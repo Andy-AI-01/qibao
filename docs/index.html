@@ -433,6 +433,190 @@ tr.dimrow:hover>td{opacity:.62}
 .j8r.on i,.j8r.on b{color:#ff6473}
 .j8r.half i,.j8r.half b{color:var(--amber)}
 .j8r.off{opacity:.55}
+
+/* ===== 高端改版层 v2：暖金玻璃拟态 ===== */
+:root{
+  --bg:#07090f; --panel:rgba(20,25,36,.72); --panel2:rgba(27,34,48,.85);
+  --line:rgba(245,181,68,.14); --txt:#eef2f9; --dim:#93a1b8;
+  --red:#ff5566; --green:#2ee59d; --amber:#f5b544; --blue:#5b9dff; --cyan:#3fe0e8;
+  --gold:linear-gradient(120deg,#ffe9b8 0%,#f5b544 45%,#c9821e 100%);
+}
+body{
+  background:
+    radial-gradient(1100px 520px at 50% -180px, rgba(245,181,68,.16), transparent 62%),
+    radial-gradient(900px 600px at -220px 30%, rgba(91,157,255,.10), transparent 60%),
+    radial-gradient(900px 600px at 112% 62%, rgba(255,85,102,.07), transparent 60%),
+    var(--bg);
+  background-attachment:fixed;
+}
+.wrap{max-width:1520px;padding:20px 16px 60px}
+header{margin-bottom:18px}
+h1{font-size:26px;font-weight:800;letter-spacing:2px;
+  background:var(--gold);-webkit-background-clip:text;background-clip:text;color:transparent;
+  filter:drop-shadow(0 2px 14px rgba(245,181,68,.35))}
+h1 span{color:transparent}
+.meta{font-size:12.5px;letter-spacing:.4px}
+button.act{border-radius:20px;padding:8px 16px;background:rgba(255,255,255,.04);
+  border:1px solid rgba(245,181,68,.25);color:#e8dcc0;transition:all .2s}
+button.act:hover{border-color:var(--amber);box-shadow:0 0 16px rgba(245,181,68,.25);color:#ffe9b8}
+.topnav{background:rgba(9,11,17,.78);backdrop-filter:blur(16px) saturate(1.4);
+  border-bottom:1px solid rgba(245,181,68,.18);border-radius:0 0 14px 14px}
+.nv{padding:12px 16px;font-size:13.5px;letter-spacing:.5px;transition:all .2s}
+.nv.on{color:#ffe9b8;text-shadow:0 0 12px rgba(245,181,68,.55)}
+.nv.on b{background:var(--gold);color:#241a05;box-shadow:0 2px 10px rgba(245,181,68,.45)}
+.regime{border-radius:16px;padding:14px 18px;font-size:13.5px;
+  background:linear-gradient(120deg,rgba(245,181,68,.10),rgba(20,25,36,.75) 55%);
+  border:1px solid rgba(245,181,68,.28);backdrop-filter:blur(12px);
+  box-shadow:0 10px 34px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.06)}
+.regime .tag{border-radius:20px;padding:4px 14px;letter-spacing:1px}
+.tag.hot{background:linear-gradient(120deg,rgba(255,85,102,.32),rgba(255,85,102,.12));
+  box-shadow:0 0 18px rgba(255,85,102,.35)}
+.tag.cold{background:linear-gradient(120deg,rgba(46,229,157,.28),rgba(46,229,157,.10));
+  box-shadow:0 0 18px rgba(46,229,157,.28)}
+.tag.mid{background:linear-gradient(120deg,rgba(245,181,68,.32),rgba(245,181,68,.12));
+  box-shadow:0 0 18px rgba(245,181,68,.35)}
+.cards{gap:14px;margin-bottom:20px}
+.card{border-radius:18px;padding:18px 18px 14px;position:relative;overflow:hidden;
+  background:linear-gradient(160deg,rgba(255,255,255,.055),rgba(20,25,36,.72) 48%);
+  border:1px solid rgba(245,181,68,.16);backdrop-filter:blur(12px);
+  box-shadow:0 14px 36px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.07);
+  transition:transform .25s, box-shadow .25s}
+.card::after{content:"";position:absolute;inset:0 0 auto 0;height:1px;
+  background:linear-gradient(90deg,transparent,rgba(245,181,68,.65),transparent)}
+.card:hover{transform:translateY(-3px);box-shadow:0 20px 44px rgba(0,0,0,.55),0 0 24px rgba(245,181,68,.14)}
+.card .n{font-size:30px;font-weight:800;letter-spacing:.5px}
+.card .l{font-size:12px;letter-spacing:1.5px;margin-top:5px}
+.card.a .n{background:var(--gold);-webkit-background-clip:text;background-clip:text;color:transparent}
+.card.r .n{color:var(--red);text-shadow:0 0 18px rgba(255,85,102,.45)}
+section.box{border-radius:18px;margin-bottom:20px;
+  background:linear-gradient(165deg,rgba(255,255,255,.045),rgba(17,22,32,.82) 42%);
+  border:1px solid rgba(245,181,68,.15);backdrop-filter:blur(12px);
+  box-shadow:0 16px 42px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.06);
+  animation:rise .55s ease both}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.box-h{padding:15px 18px;background:linear-gradient(180deg,rgba(245,181,68,.07),transparent);
+  border-bottom:1px solid rgba(245,181,68,.14)}
+.box-h h2{font-size:16px;font-weight:700;letter-spacing:1.5px;display:flex;align-items:center;gap:10px}
+.box-h h2::before{content:"";width:4px;height:17px;border-radius:2px;background:var(--gold);
+  box-shadow:0 0 12px rgba(245,181,68,.7)}
+.box-h .cnt{font-size:12.5px}
+input[type=search]{border-radius:20px;padding:8px 16px;width:170px;
+  background:rgba(255,255,255,.05);border:1px solid rgba(245,181,68,.22);transition:all .2s}
+input[type=search]:focus{border-color:var(--amber);box-shadow:0 0 16px rgba(245,181,68,.3)}
+table{font-size:13.5px}
+th,td{padding:10px 10px;border-bottom:1px solid rgba(255,255,255,.045)}
+th{font-size:12px;letter-spacing:1px;color:#a8b5c9;background:rgba(13,17,25,.92);
+  backdrop-filter:blur(10px);border-bottom:1px solid rgba(245,181,68,.2)}
+tbody tr{transition:background .15s}
+tbody tr:hover{background:linear-gradient(90deg,rgba(245,181,68,.07),rgba(245,181,68,.02))}
+.name{font-size:14px;letter-spacing:.4px}
+.up{color:#ff6b7a;text-shadow:0 0 10px rgba(255,85,102,.35)}
+.down{color:#2ee59d;text-shadow:0 0 10px rgba(46,229,157,.3)}
+.pill{border-radius:20px;padding:3px 10px;font-size:11.5px;letter-spacing:.5px;
+  border:1px solid rgba(255,255,255,.08)}
+.pill.y{background:linear-gradient(120deg,rgba(245,181,68,.34),rgba(245,181,68,.13));color:#ffd98a;
+  box-shadow:0 0 12px rgba(245,181,68,.22)}
+.pill.r{background:linear-gradient(120deg,rgba(255,85,102,.36),rgba(255,85,102,.14));color:#ff97a2;
+  box-shadow:0 0 12px rgba(255,85,102,.25)}
+.pill.m{background:linear-gradient(120deg,rgba(190,120,255,.34),rgba(255,107,240,.13));color:#e3b3ff;
+  box-shadow:0 0 12px rgba(190,120,255,.25)}
+.pill.c{background:linear-gradient(120deg,rgba(63,224,232,.30),rgba(63,224,232,.11));color:#8df2f7}
+.pill.g{background:rgba(255,255,255,.07);color:#a8b5c9}
+.pill.hot{border-color:rgba(255,85,102,.55)}
+.why{color:#7fe7ee}
+.morebtn{border-radius:20px;padding:9px 24px;background:linear-gradient(120deg,rgba(245,181,68,.16),rgba(245,181,68,.05));
+  border:1px solid rgba(245,181,68,.4);color:#ffd98a;letter-spacing:1px;transition:all .2s}
+.morebtn:hover{box-shadow:0 0 20px rgba(245,181,68,.35);border-color:var(--amber)}
+.scroll::-webkit-scrollbar{width:6px;height:6px}
+.scroll::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#c9821e,#f5b544);border-radius:3px}
+.scroll::-webkit-scrollbar-track{background:rgba(255,255,255,.03)}
+.corecard,.pitcard,.chaincard,.gccard{border-radius:16px!important;
+  background:linear-gradient(160deg,rgba(255,255,255,.05),rgba(20,25,36,.75) 50%)!important;
+  border:1px solid rgba(245,181,68,.16)!important;
+  box-shadow:0 12px 30px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.06);
+  transition:transform .25s, box-shadow .25s}
+.corecard:hover,.pitcard:hover,.chaincard:hover,.gccard:hover{transform:translateY(-3px);
+  box-shadow:0 18px 40px rgba(0,0,0,.5),0 0 22px rgba(245,181,68,.15)}
+.bars .b i{background:linear-gradient(180deg,#ffe9b8,#f5b544 55%,#c9821e);
+  border-radius:3px 3px 0 0;box-shadow:0 0 10px rgba(245,181,68,.35)}
+footer{border-top:1px solid rgba(245,181,68,.15);letter-spacing:.4px}
+@media (max-width:820px){
+  h1{font-size:22px}
+  .card .n{font-size:25px}
+  .wrap{padding:14px 10px 50px}
+}
+
+/* 解释收起：说明文字与异动解读列默认折叠，点「解释」展开 */
+body.hide-notes .note{display:none!important}
+body.hide-notes #tboom th:nth-child(9),body.hide-notes #tboom td:nth-child(9){display:none}
+
+/* 页脚计算公式折叠 */
+footer details.formula summary{cursor:pointer;color:#ffd98a;font-size:13px;font-weight:700;
+  letter-spacing:2px;padding:10px 2px;list-style:none}
+footer details.formula summary::-webkit-details-marker{display:none}
+footer details.formula summary::after{content:" ▸";color:var(--amber)}
+footer details.formula[open] summary::after{content:" ▾"}
+footer .formula-body{padding-top:6px}
+
+/* 龙虎榜高端化 */
+.lhbstat{border-radius:14px;padding:13px 16px;font-size:13px;line-height:1.8;color:#b9c6da;
+  background:linear-gradient(120deg,rgba(245,181,68,.08),rgba(20,25,36,.7) 55%);
+  border:1px solid rgba(245,181,68,.2);border-left:3px solid var(--amber);
+  box-shadow:0 10px 28px rgba(0,0,0,.4)}
+.lhbstat.r{border-left-color:var(--red);background:linear-gradient(120deg,rgba(255,85,102,.12),rgba(20,25,36,.7) 55%)}
+.lhbstat.g{border-left-color:rgba(245,181,68,.4);color:#93a1b8;font-size:12.5px}
+.lhbgrp{margin:20px 0 8px}
+.lhbgrp .pill{font-size:12.5px;padding:5px 14px;letter-spacing:1px}
+.lhbw{font-size:12px;color:#93a1b8}
+.lhbct{font-size:12px;color:#ffd98a}
+.lhbt{font-size:13px}
+.lhbt th{font-size:12px;letter-spacing:1px;padding:9px 10px;color:#a8b5c9;
+  border-bottom:1px solid rgba(245,181,68,.2)}
+.lhbt td{padding:9px 10px;border-bottom:1px solid rgba(255,255,255,.045)}
+.lhbt td.nm{font-size:13.5px;color:#eef2f9}
+.lhbt tbody tr{transition:background .15s}
+.lhbt tbody tr:hover{background:linear-gradient(90deg,rgba(245,181,68,.07),rgba(245,181,68,.02))}
+.nrat-hi{color:#ffd98a;font-weight:800;text-shadow:0 0 12px rgba(245,181,68,.5)}
+.nrat-mid{color:#f5b544;font-weight:700}
+.nrat-lo{color:#2ee59d}
+.hmrow{gap:10px}
+.hmchip{border-radius:14px;padding:10px 14px;
+  background:linear-gradient(160deg,rgba(255,255,255,.055),rgba(20,25,36,.75) 50%);
+  border:1px solid rgba(245,181,68,.18);box-shadow:0 10px 26px rgba(0,0,0,.42);
+  transition:transform .25s,box-shadow .25s}
+.hmchip:hover{transform:translateY(-2px);box-shadow:0 14px 32px rgba(0,0,0,.5),0 0 18px rgba(245,181,68,.16)}
+.hmchip b{color:#ffd98a;letter-spacing:.5px}
+.hmchip em{color:#ff97a2;font-style:normal;font-weight:700}
+.drank{border-radius:16px;padding:16px 18px;margin:14px 0;
+  background:linear-gradient(165deg,rgba(255,255,255,.045),rgba(17,22,32,.82) 45%);
+  border:1px solid rgba(245,181,68,.16);box-shadow:0 14px 36px rgba(0,0,0,.45)}
+.drh{font-size:14.5px;font-weight:700;letter-spacing:1.5px;color:#ffe9b8;margin-bottom:10px}
+.drow{padding:10px 6px;border-bottom:1px solid rgba(255,255,255,.045);border-radius:10px;transition:background .15s}
+.drow:hover{background:rgba(245,181,68,.05)}
+.dnum{font-family:ui-monospace,Consolas,monospace;color:#5a6779;font-size:13px}
+.dnum.top{background:var(--gold);-webkit-background-clip:text;background-clip:text;color:transparent;
+  font-weight:800;font-size:15px}
+.dname{font-size:13.5px;color:#eef2f9}
+.dnet{font-size:14px;font-weight:800}
+.di.b{color:#ff97a2}.di.s{color:#2ee59d}
+.drmore,.cg-more{color:#ffd98a;letter-spacing:1px;padding:12px;text-align:center;cursor:pointer}
+.drmore:hover,.cg-more:hover{text-shadow:0 0 14px rgba(245,181,68,.6)}
+.seatd{color:#c9d6e8}
+
+/* 重点席位追踪卡片 */
+.watchgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin:4px 0 16px}
+.watchcard{border-radius:16px;padding:14px 16px;opacity:.55;
+  background:linear-gradient(160deg,rgba(255,255,255,.04),rgba(20,25,36,.72) 50%);
+  border:1px solid rgba(255,255,255,.08);transition:all .25s}
+.watchcard.hit{opacity:1;border-color:rgba(245,181,68,.45);
+  box-shadow:0 14px 34px rgba(0,0,0,.5),0 0 22px rgba(245,181,68,.18)}
+.watchcard.hit:hover{transform:translateY(-2px)}
+.watch-h{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+.watch-h b{font-size:14.5px;letter-spacing:1px;color:#ffe9b8}
+.watchcard .dline2{display:flex;flex-wrap:wrap;gap:6px}
+.watchcard .di{border-radius:8px;padding:3px 9px;background:rgba(255,255,255,.05);font-size:12px}
+.sty.s17{color:#ff3b30;font-weight:700}   /* 隔日砸盘 */
+
 </style>
 </head>
 <body>
@@ -455,7 +639,7 @@ tr.dimrow:hover>td{opacity:.62}
 
 <section class="box" id="sec-pick">
   <div class="box-h">
-    <h2 style="color:var(--amber)">● 板块推荐</h2>
+    <h2>板块推荐</h2>
     <span class="cnt" id="cpick">--</span>
     <span class="sp"></span>
     <span class="cnt">资金＋催化＋高度＋持续性 四项打分（满分10）</span>
@@ -465,7 +649,7 @@ tr.dimrow:hover>td{opacity:.62}
 
 <section class="box" id="sec-cycle">
   <div class="box-h">
-    <h2 style="color:var(--red)">● 情绪周期</h2>
+    <h2>情绪周期</h2>
     <span class="cnt" id="cstage">--</span>
     <span class="sp"></span>
     <span class="cnt">冰点<span style="display:inline-block;width:9px;height:9px;background:#3b82f6;border-radius:2px;margin:0 3px 0 6px"></span>
@@ -491,9 +675,10 @@ tr.dimrow:hover>td{opacity:.62}
 </nav>
 
 
+
 <section class="box" id="sec-flow" data-nv="flow">
   <div class="box-h">
-    <h2 style="color:var(--green)">● 资金流向 · 早盘解读</h2>
+    <h2>资金流向 · 早盘解读</h2>
     <span class="cnt" id="cflow">--</span>
     <span class="sp"></span>
     <span class="cnt" id="crotate"></span>
@@ -506,10 +691,10 @@ tr.dimrow:hover>td{opacity:.62}
 
 <section class="box" id="sec-ladder" data-nv="ladder">
   <div class="box-h">
-    <h2 style="color:var(--red)">● 连板梯队</h2>
+    <h2>连板梯队</h2>
     <span class="cnt" id="cladder">--</span>
     <span class="sp"></span>
-    <h2 style="color:var(--cyan)">● 集合竞价三判</h2>
+    <h2>集合竞价三判</h2>
     <span class="cnt" id="cau">待采集</span>
     <span class="cnt" id="autime">9:25 自动</span>
   </div>
@@ -521,7 +706,7 @@ tr.dimrow:hover>td{opacity:.62}
 
 <section class="box" id="sec-ind" data-nv="ind">
   <div class="box-h" style="flex-wrap:wrap">
-    <h2 style="color:var(--amber)">● 板块催化</h2>
+    <h2>板块催化</h2>
     <div class="tabs" id="indtabs">
       <span class="tab on" data-t="blk">同花顺板块</span>
       <span class="tab" data-t="ind">行业</span>
@@ -545,7 +730,7 @@ tr.dimrow:hover>td{opacity:.62}
 
 <section class="box" id="sec-chain" data-nv="chain">
   <div class="box-h">
-    <h2 style="color:var(--pink,#ff5c7a)">● 产业链催化引擎</h2>
+    <h2>产业链催化引擎</h2>
     <span class="cnt" id="cchain">--</span>
     <span class="sp"></span>
     <span class="cnt" id="cchain2">快讯 → 题材 → 产业链 → 个股</span>
@@ -556,7 +741,7 @@ tr.dimrow:hover>td{opacity:.62}
 
 <section class="box" id="sec-group" data-nv="group">
   <div class="box-h">
-    <h2 style="color:var(--amber,#ffb020)">● 弱市抱团 · 分歧找核心</h2>
+    <h2>弱市抱团 · 分歧找核心</h2>
     <span class="cnt" id="cgroup">--</span>
     <span class="sp"></span>
     <span class="cnt">抱团=各板块最高标 · 核心=全市场唯一逆势标的</span>
@@ -565,7 +750,7 @@ tr.dimrow:hover>td{opacity:.62}
 </section>
 
 <section class="box" id="sec-core" data-nv="core">
-  <div class="box-h"><h2 style="color:#ff5c8a">● 今日核心起爆池</h2>
+  <div class="box-h"><h2>今日核心起爆池</h2>
     <span class="cnt" id="ccore">--</span>
     <span class="sp"></span>
     <span class="cnt">只收「放量向上突破」类：生命线 / 平台强破 / 平台中破 / 底共振 ｜ 坑已独立</span></div>
@@ -573,7 +758,7 @@ tr.dimrow:hover>td{opacity:.62}
 </section>
 <section class="box" id="sec-boom" data-nv="boom">
   <div class="box-h" style="flex-wrap:wrap">
-    <h2 style="color:var(--amber)">● 起爆体系信号</h2>
+    <h2>起爆体系信号</h2>
     <div class="tabs" id="tabs">
       <span class="tab on" data-t="ALL">全部<b id="c-ALL">0</b></span>
       <span class="tab" data-t="T">趋势档<b id="c-T">0</b></span>
@@ -600,7 +785,7 @@ tr.dimrow:hover>td{opacity:.62}
 
 <section class="box" id="sec-pit" data-nv="pit">
   <div class="box-h">
-    <h2 style="color:#ff2e63">● 跌停坑 · 恐慌出清</h2>
+    <h2>跌停坑 · 恐慌出清</h2>
     <span class="cnt" id="cpit">--</span>
     <span class="sp"></span>
     <span class="cnt">60日新低 + 放量1.5倍 + 跌5% ｜ T+1 开盘买，持20日</span>
@@ -610,7 +795,7 @@ tr.dimrow:hover>td{opacity:.62}
 
 <section class="box" id="sec-lhb" data-nv="lhb">
   <div class="box-h">
-    <h2 style="color:#a78bfa">● 龙虎榜 · 游资 / 机构</h2>
+    <h2>龙虎榜 · 游资 / 机构</h2>
     <span class="cnt" id="clhb">--</span>
     <span class="sp"></span>
     <span class="cnt">净买额 ÷ 当日成交额 是唯一有效的尺子</span>
@@ -629,13 +814,13 @@ tr.dimrow:hover>td{opacity:.62}
   <div class="wt" id="mbody"></div>
   <div class="wtip">Esc 或点左侧空白处关闭</div>
 </div></div>
-<footer>
+<footer><details class="formula"><summary>计算公式</summary><div class="formula-body">
 <b>信号（v13.7 对齐同花顺公式）</b>：黄「爆」一爆＝涨≥5%＋1.5倍量＋站上20线＋量比＜5（<b>唤醒不是买点</b>，20日均值 +2.0% 略跑输基准）｜红「二爆」＝深洗后放量收复5日线，或强洗不破20线后放量破前高，且 MACD 零上｜白「二板」｜◆「加仓」＝连板＋均线多头发散｜青「生命线」＝缩量整理不破120日线后放量突破（胜率 60.6%）｜红/橙「平台强破／中破」＝首板后 5~15 日平台上沿缩量整理后放量突破（掩码法，强破要求平台最低不破首板收盘）｜橙「横盘突破」＝60日振幅≤30%后爆量破箱顶｜<b style="color:#ff6473">紫「坑」＝新低＋放量1.5倍＋跌5%（恐慌出清，20日均值 +8.05%／胜率 65.0%，最强买点）</b>｜绿「磨」＝新低＋缩量＋MACD柱缩短＋20线走平（阴跌磨底，胜率 45.4%，回避）｜蓝「新低」＝60日新低（普通）｜蓝「弃」＝首板平台破位｜绿「减仓」＝顶背离/滞涨（仅高位）｜红「清仓」＝高位天量大阴（20日 -2.10%／胜率 35.3%）｜绿「破20」＝破20日线3日未收回｜灰「炸板」＝触板未封。<br>
 <b>三档</b>：趋势档＝市值≥104亿 且 120日位置≥70%｜妖股档＝市值≤50亿、股价≤10元、位置≤30%｜其余归「其他」。位置＝(收盘−120日最低)÷(120日最高−120日最低)。<br>
 <b>情绪周期</b>：冰点（跌停≥20 或 上涨占比≤20%）→ 启动（跌停≤10 且 涨停≥50）→ 发酵（涨停≥60）→ 高潮（涨停≥90 或 上涨占比≥80%）→ 退潮。<b>高潮是卖点，不是买点。</b><br>
 <b>资金流向</b>：行业成交额占全市场比例，与20日均值比较。变化≥+20%为流入；占比连升≥3天标「驻扎」，1-2天标「升温」，0天标「过路」。<br><b>轮动七档</b>（强度→连续性→变动频率）：第一名≤3家＝混沌无主线（空仓）｜连≥3天且≥6家＝主线确立（可重仓）｜连≥2天且≥4家＝主线形成（可加仓）｜≥12家只当1天＝单日爆发（次日看延续）｜换≤1次＝独苗主线（只做龙头）｜换2次＝双线跷跷板（跌的买涨的卖）｜换3-4次＝多点轮动（做首板）｜换5次＝电风扇（只做最强，次日必走）。<br>
 <b>量能</b>：今日全市场成交额÷20日均值，≥1.2倍为增量（可做趋势），≤1.05倍为存量（快进快出）。
-</footer>
+</div></details></footer>
 </div>
 
 <script src="data.js"></script>
@@ -833,6 +1018,7 @@ function renderBrief(b, pre){
   h+= state.briefTab==='pre'?preHTML(pre):midHTML(b);
   box.innerHTML=h;
 }
+
 
 function renderFlow(f){
   const box=document.getElementById('tflow');
@@ -1568,7 +1754,7 @@ function renderCore(list){
 }
 
 
-const STYCLS={'超短隔日':'s1','三板组':'s2','撬板王':'s3','格局王':'s4',
+const STYCLS={'隔日砸盘':'s17','超短隔日':'s1','三板组':'s2','撬板王':'s3','格局王':'s4',
   '打板客':'s5','低吸派':'s6','首板挖掘':'s7','量化通道':'s8','机构席位':'s9',
   '北向资金':'s10','外资券商':'s11','散户型':'s12','波段派':'s13',
   '疑似分仓':'s14','单票重仓':'s15','单边砸盘':'s16'};
@@ -1649,7 +1835,7 @@ async function loadLhb(){
     const d=await r.json();
     if(!d||!d.rows||!d.rows.length) return;
     DATA.lhb=d.rows; DATA.lhb_top=d.top||[];
-    DATA.lhb_brief=d.brief||{}; DATA.lhb_dept=d.dept||[];
+    DATA.lhb_brief=d.brief||{}; DATA.lhb_dept=d.dept||[]; DATA.lhb_watch=d.watch||null;
     DATA.lhb_date=d.trade_date||'';
     renderLhb(DATA.lhb, DATA.lhb_top, DATA.lhb_brief);
     const nb=document.getElementById('nv-lhb');
@@ -1657,6 +1843,54 @@ async function loadLhb(){
   }catch(e){}
 }
 
+
+/* 重点席位置顶追踪：改名单就改这里 */
+const WATCH_SEATS=[
+  {kw:'彩田路',label:'华泰深圳彩田路'},
+  {kw:'欢乐海岸',label:'欢乐海岸'},
+  {kw:'宁波桑田路',label:'宁波桑田路'},
+  {kw:'佛山',label:'佛山无影脚'},
+  {kw:'北一环',label:'成都北一环'},
+  {kw:'溧阳路',label:'上海溧阳路'},
+  {kw:'紫阳东路',label:'武汉紫阳东路'},
+  {kw:'绍兴路',label:'绍兴路'},
+  {kw:'世纪大道',label:'上海世纪大道'},
+  {kw:'江苏路',label:'章盟主 · 江苏路'},
+  {kw:'葛卫东',label:'葛卫东 · 国君上海分'},
+  {kw:'黄河路',label:'大连黄河路'}
+];
+function watchSeats(list, dept){
+  let h='<div class="lhbgrp"><span class="pill y">重点席位追踪</span>'+
+        '<span class="lhbw">一线游资 · 置顶盯盘 · 没出现就是今日未上榜</span></div><div class="watchgrid">';
+  if(DATA.lhb_watch && DATA.lhb_watch.length){
+    for(const w of DATA.lhb_watch){
+      const hit=w.hit, net=w.net||0, items=w.items||[];
+      h+='<div class="watchcard'+(hit?' hit':'')+'">'+
+        '<div class="watch-h"><b>'+esc(w.label)+'</b>'+
+        (hit?'<span class="dnet '+(net>=0?'up':'down')+'">'+(net>=0?'+':'')+(net/1e4).toFixed(2)+'亿</span>'
+            :'<span class="dimx">今日未上榜</span>')+'</div>'+
+        (hit?'<div class="dline2">'+items.map(x=>'<span class="di '+(x.s==='买'?'b':'s')+'">'+x.s+' '+esc(x.n)+' '+(x.amt/1e4).toFixed(2)+'亿</span>').join('')+'</div>'
+            :'<div class="dline2 dimx">买卖前五均无此席位</div>')+
+        '</div>';
+    }
+    return h+'</div>';
+  }
+  for(const w of WATCH_SEATS){
+    const ds=(dept||[]).filter(d=>(d.dept||'').includes(w.kw)||(d.tag||'')===w.kw||(d.short||'').includes(w.kw));
+    const items=[];
+    let net=0;
+    for(const d of ds){ net+=d.net||0; for(const it of (d.items||[])) items.push(it); }
+    const hit=items.length>0;
+    h+='<div class="watchcard'+(hit?' hit':'')+'">'+
+      '<div class="watch-h"><b>'+esc(w.label)+'</b>'+
+      (hit?'<span class="dnet '+(net>=0?'up':'down')+'">'+(net>=0?'+':'')+(net/1e4).toFixed(2)+'亿</span>'
+          :'<span class="dimx">今日未上榜</span>')+'</div>'+
+      (hit?'<div class="dline2">'+items.map(x=>'<span class="di '+(x.s==='买'?'b':'s')+'">'+x.s+' '+esc(x.n)+' '+(x.amt/1e4).toFixed(2)+'亿</span>').join('')+'</div>'
+          :'<div class="dline2 dimx">买卖前五均无此席位</div>')+
+      '</div>';
+  }
+  return h+'</div>';
+}
 function renderLhb(list, top, brief){
   const box=document.getElementById('tlhb'), c=document.getElementById('clhb');
   if(!box) return;
@@ -1683,6 +1917,7 @@ function renderLhb(list, top, brief){
     }
     h+=`</div>`;
   }
+  h+=watchSeats(list, DATA.lhb_dept||[]);
   h+=deptRank(DATA.lhb_dept||[]);
   h+=`<div class="lhbstat g">
     <span>回测 21255 条 / 253 个交易日：全样本 <b class="down">D1 -0.17%</b> 胜率 45.8% ·
@@ -1793,7 +2028,7 @@ function renderBoom(rows,q){
     '坑':'m','磨':'g','弃':'g','减仓':'g','破20':'g'};
   let h='<table><thead><tr><th>代码</th><th>名称</th><th class="hm" style="text-align:left">行业</th>'+
         '<th class="hm">连板</th><th class="hm">现价</th><th>涨跌幅</th>'+
-        '<th style="text-align:left">信号类型</th><th style="text-align:left">异动解读</th>'+
+        '<th style="text-align:left">信号类型</th><th style="text-align:left">强关联</th><th style="text-align:left">异动解读</th>'+
         '<th class="hm" style="text-align:left">催化</th>'+
         '<th class="hm">市值</th><th class="hm">位置</th><th class="hm">量比</th><th class="hm">换手</th><th>距20线</th></tr></thead><tbody>';
   
@@ -1814,6 +2049,7 @@ function renderBoom(rows,q){
       <td class="hm">${r.close.toFixed(2)}</td>
       <td class="${r.chg>0?'up':'down'}">${r.chg>0?'+':''}${r.chg.toFixed(2)}%</td>
       <td style="text-align:left">${pills}</td>
+      <td style="text-align:left">${(r.links&&r.links.length)?r.links.slice(0,3).map(l=>`<span class="why" title="${esc(l.name)} 相关${l.corr} 同涨跌${Math.round(l.same_dir*100)}% 同步大涨${l.co_up}次${l.ind?' · '+esc(l.ind):''}">${esc(l.name)}<b class="more">${l.corr.toFixed(2)}</b></span>`).join(' '):'<span style="color:var(--dim)">-</span>'}</td>
       <td style="text-align:left">${r.reason?`<span class="why" data-full="${esc(r.desc||r.reason)}" data-nm="${esc(r.name||'')}" title="${esc(r.desc||r.reason)}">${esc(r.reason)}<b class="more">⋯</b></span>`:'<span style="color:var(--dim)">-</span>'}</td>
       <td class="hm" style="text-align:left">${r.cat?`<span class="pill ${ccls}">${r.cat}</span>`:'-'}</td>
       <td class="hm">${r.cap?r.cap.toFixed(0)+'亿':'-'}</td>
