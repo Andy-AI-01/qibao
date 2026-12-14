@@ -1,4 +1,4 @@
-﻿name: update-radar
+name: update-radar
 
 on:
   schedule:
@@ -53,16 +53,11 @@ jobs:
           fi
 
       - name: scan
-        continue-on-error: true
         run: |
-          # 先删掉上一次的产物：万一 python 在进异常处理之前就挂了（比如语法错误），
-          # 兜底也写不出文件，verify 会因为"文件不存在"而失败，而不是拿旧数据蒙混过关
-          rm -f docs/data.json docs/data.js
-          echo "=== before ==="
-          ls -la
-          python scan_cloud.py || echo "scan 返回非 0（已兜底写占位 data.json，不阻断）"
-          echo "=== after ==="
-          ls -la docs
+          # 不再预删旧产物、也不吞退出码：扫描崩溃时保留上一份正常数据，
+          # 本步失败即整轮红叉告警，后面的 verify/push/commit 都不执行，
+          # 绝不用空占位数据覆盖正常结果（失败原因见 docs/status.json 日志输出）。
+          python scan_cloud.py
 
       - name: verify
         run: |
@@ -71,10 +66,20 @@ jobs:
             exit 1
           fi
           echo "OK size=$(wc -c < docs/data.json)"
-          if grep -q '"error"' docs/data.json; then
-            echo "::warning::data.json 里带 error 字段（抓取不完整或扫描异常），页面会显示红条"
-            python -c "import json;d=json.load(open('docs/data.json',encoding='utf-8'));print('trade_date=%s boom=%d error=%s'%(d.get('trade_date'),len(d.get('boom') or []),(d.get('error') or '')[:160]))"
-          fi
+          # error 字段正常时为空字符串，只在非空时告警（旧写法 grep '"error"' 恒命中）
+          python - <<'PY'
+          import json, collections
+          d = json.load(open('docs/data.json', encoding='utf-8'))
+          td = d.get('trade_date')
+          stale = sum(1 for k in ('boom', 'risk') for r in (d.get(k) or []) if r.get('date') != td)
+          print('trade_date=%s boom=%d risk=%d stale=%d stale_dropped=%s error=%s' % (
+              td, len(d.get('boom') or []), len(d.get('risk') or []), stale,
+              d.get('stale_dropped'), (d.get('error') or '')[:160]))
+          if stale:
+              print('::warning::榜单混入 %d 只非当日信号' % stale)
+          if d.get('error'):
+              print('::warning::data.json 带 error（抓取不完整），页面会显示红条')
+          PY
 
       - name: push
         continue-on-error: true
