@@ -440,6 +440,8 @@ def _short_why(x):
 # ============================================================
 HOTMONEY = [
     # ---- 具体席位必须放在笼统的"证券股份有限公司××"之前，否则会被吃掉 ----
+    ("彩田路", "格局王", ["深圳彩田路"], "华泰证券深圳彩田路，大资金席位"),
+    ("黄河路", "超短隔日", ["大连黄河路"], "大连黄河路席位"),
     ("紫阳东路", "超短隔日", ["武汉紫阳东路"], "武汉帮代表席位（在武汉，不在杭州）"),
     ("知春路", "超短隔日", ["北京知春路"], "北京游资席位，偏超短"),
     ("溧阳路", "超短隔日", ["上海溧阳路"], "老牌超短席位"),
@@ -458,8 +460,9 @@ HOTMONEY = [
       "东方财富证券股份有限公司昌都", "东方财富证券股份有限公司林芝",
       "东方财富证券股份有限公司日喀则", "东方财富证券股份有限公司那曲"],
      "东财西藏各营业部，散户与量化混合"),
-    ("江苏路", "超短隔日", ["长宁区江苏路", "江苏路证券营业部"], "上海长宁区江苏路席位，不是赵老哥"),
+    ("江苏路", "隔日砸盘", ["长宁区江苏路", "江苏路证券营业部"], "章盟主席位，国泰君安上海江苏路，隔日砸盘王"),
     ("浙江互联网", "量化通道", ["浙江互联网分公司"], "国信浙江互联网分公司"),
+    ("葛卫东", "波段派", ["国泰君安证券股份有限公司上海分公司"], "葛老大，混沌投资，大资金波段"),
     ("机构通道", "机构席位",
      ["证券股份有限公司总部", "证券股份有限公司上海分公司",
       "证券股份有限公司北京分公司", "证券股份有限公司深圳分公司"],
@@ -507,7 +510,7 @@ STYLE_CLS = {
     "超短隔日": "s1", "三板组": "s2", "撬板王": "s3", "格局王": "s4",
     "打板客": "s5", "低吸派": "s6", "首板挖掘": "s7", "量化通道": "s8",
     "机构席位": "s9", "北向资金": "s10", "外资券商": "s11", "散户型": "s12",
-    "波段派": "s13",
+    "波段派": "s13", "隔日砸盘": "s17",
 }
 
 
@@ -608,6 +611,52 @@ def _em_page(rep, flt, page, size):
     return (j.get("result") or {}).get("data") or []
 
 
+
+# 一线游资重点席位追踪（后端聚合全量席位明细，不受营业部排行 top45 截断影响）
+WATCH_SEATS = [
+    ("彩田路", "华泰深圳彩田路"),
+    ("欢乐海岸", "欢乐海岸"),
+    ("宁波桑田路", "宁波桑田路"),
+    ("佛山", "佛山无影脚"),
+    ("北一环", "成都北一环"),
+    ("溧阳路", "上海溧阳路"),
+    ("紫阳东路", "武汉紫阳东路"),
+    ("绍兴路", "绍兴路"),
+    ("世纪大道", "上海世纪大道"),
+    ("江苏路", "章盟主 · 江苏路"),
+    ("葛卫东", "葛卫东 · 国君上海分"),
+    ("黄河路", "大连黄河路"),
+]
+
+
+def lhb_watch(seats, name_map):
+    """重点席位当日动向：逐席位聚合买卖明细。
+    返回 [{kw,label,hit,net,buy,sell,items:[{c,n,amt,s}]}]，net/amt 单位万元。"""
+    out = []
+    for kw, label in WATCH_SEATS:
+        buy = sell = 0.0
+        cells = {}
+        for code, sn in (seats or {}).items():
+            for key in ("buy", "sell"):
+                for it in sn.get(key, []):
+                    if kw not in (it.get("dept") or "") and it.get("tag") != kw:
+                        continue
+                    amt = float(it.get("amt") or 0)
+                    if key == "buy":
+                        buy += amt
+                    else:
+                        sell += amt
+                    kk = (code, key)
+                    if kk not in cells:
+                        cells[kk] = dict(c=code, n=name_map.get(code, code),
+                                         amt=round(amt), s="买" if key == "buy" else "卖")
+        items = sorted(cells.values(), key=lambda x: -x["amt"])
+        out.append(dict(kw=kw, label=label, hit=bool(items),
+                        net=round(buy - sell), buy=round(buy), sell=round(sell),
+                        items=items))
+    return out
+
+
 def lhb_dept_rank(seats, name_map, top=20):
     """按营业部聚合当日买卖 -> 净买排行（复刻打板客网那张图）"""
     agg = {}
@@ -697,11 +746,11 @@ def lhb_today(date_str):
     txt = em_get("https://datacenter-web.eastmoney.com/api/data/v1/get?" +
                  urllib.parse.urlencode(q))
     if not txt:
-        return [], []
+        return [], [], [], []
     try:
         j = json.loads(txt)
     except Exception:
-        return [], []
+        return [], [], [], []
     raw = (j.get("result") or {}).get("data") or []
     # 同一只股票可能因多个原因上榜（涨幅榜+换手榜），按 code 去重
     # 规则：保留净买占比绝对值最大的一行，上榜原因合并
@@ -804,10 +853,15 @@ def lhb_today(date_str):
     except Exception:
         drank = []
 
+    try:
+        watch = lhb_watch(seats, nmap)
+    except Exception:
+        watch = []
+
     STRONG = ("游资抢筹", "龙虎强买", "龙虎净买")
     top = [x for x in rows if any(t in x["tags"] for t in STRONG)]
     top.sort(key=lambda x: -x["nrat"])
-    return rows, top, drank
+    return rows, top, drank, watch
 
 
 def _norm_date(d):
@@ -833,27 +887,27 @@ def lhb_latest(dstr=None, back=4):
     base = datetime.datetime.strptime(dstr, "%Y-%m-%d")
     for i in range(start, start + back + 1):
         d = (base - datetime.timedelta(days=i)).strftime("%Y-%m-%d")
-        rows, top, dr = lhb_today(d)
+        rows, top, dr, watch = lhb_today(d)
         if rows:
-            return d, rows, top, dr
+            return d, rows, top, dr, watch
         time.sleep(0.2)
-    return "", [], [], []
+    return "", [], [], [], []
 
 
 def do_lhb():
     """单独跑一次龙虎榜，写 docs/lhb.json（每晚 20:00 由 lhb.yml 触发，约 10 秒）"""
     out = {}
     try:
-        trade_date, rows, top, dr = lhb_latest()
+        trade_date, rows, top, dr, watch = lhb_latest()
         b = lhb_brief(rows)
         out = dict(trade_date=trade_date, rows=rows, top=top[:40],
-                   brief=b, dept=dr, n=len(rows),
+                   brief=b, dept=dr, watch=watch, n=len(rows),
                    ts=bjnow().strftime("%Y-%m-%d %H:%M:%S"))
         print("龙虎榜 %s：上榜 %d 只 / 强信号 %d / 营业部 %d"
               % (trade_date or "无", len(rows), len(top), len(dr)), flush=True)
     except Exception as e:
         print("龙虎榜失败 %s" % e, flush=True)
-        out = dict(trade_date="", rows=[], top=[], brief={}, dept=[], n=0,
+        out = dict(trade_date="", rows=[], top=[], brief={}, dept=[], watch=[], n=0,
                    ts=bjnow().strftime("%Y-%m-%d %H:%M:%S"), error=str(e))
     p = os.path.join(DOCS, "lhb.json")
     with open(p, "w", encoding="utf-8") as f:
@@ -3048,6 +3102,74 @@ def do_push():
     print("  推送完成：%d 个渠道" % n if n else "  推送跳过：没配置 WECHAT_WEBHOOK_URL / FEISHU_WEBHOOK_URL / TELEGRAM_*", flush=True)
 
 
+
+
+def strong_links(rows, closes_map, name_of, ind_map, trade_date, days=20, topn=5):
+    """强关联标的：对信号榜每只股票，在全活跃池里找近 days 日收益最联动的股票。
+
+    三个指标：Pearson 相关系数（主）、同涨同跌率、同步大涨次数（情绪共同体验证）。
+    只用最后一根 K 线日期 == trade_date 的股票，避免旧数据污染关联计算。
+    结果写入 r["links"]，按相关系数降序，低于 0.5 的不收。
+    """
+    import math
+    pool = {}
+    for code, (last_date, closes) in closes_map.items():
+        if last_date != trade_date or len(closes) < days + 1:
+            continue
+        cs = closes[-(days + 1):]
+        rets = []
+        ok = True
+        for i in range(1, len(cs)):
+            if cs[i - 1] <= 0:
+                ok = False
+                break
+            rets.append(cs[i] / cs[i - 1] - 1.0)
+        if not ok or len(rets) != days:
+            continue
+        mean = sum(rets) / days
+        centered = [x - mean for x in rets]
+        norm = math.sqrt(sum(x * x for x in centered))
+        if norm <= 0:
+            continue
+        lim = 0.195 if code.startswith(("30", "68")) else 0.095
+        pool[code] = (rets, centered, norm, lim)
+    if not pool:
+        return 0
+    done = 0
+    for r in rows:
+        me = pool.get(r["code"])
+        if not me:
+            r["links"] = []
+            continue
+        my_rets, my_c, my_norm, my_lim = me
+        scored = []
+        for code, (rets, centered, norm, lim) in pool.items():
+            if code == r["code"]:
+                continue
+            dot = 0.0
+            same = 0
+            co_up = 0
+            for a, b, ca, cb in zip(my_rets, rets, my_c, centered):
+                dot += ca * cb
+                if (a > 0 and b > 0) or (a < 0 and b < 0):
+                    same += 1
+                if a >= my_lim and b >= lim:
+                    co_up += 1
+            corr = dot / (my_norm * norm)
+            if corr >= 0.5:
+                scored.append((corr, same, co_up, code))
+        scored.sort(reverse=True)
+        r["links"] = [
+            dict(code=code, name=name_of.get(code, code),
+                 ind=ind_map.get(code, "") or "",
+                 corr=round(corr, 2), same_dir=round(same / days, 2),
+                 co_up=co_up)
+            for corr, same, co_up, code in scored[:topn]
+        ]
+        done += 1
+    return done
+
+
 def main():
     # 中期趋势先算：等 5000 只票抓完，行情源已被限流，指数 K 线基本拉不到
     trend = None
@@ -3094,6 +3216,7 @@ def main():
           % (len(active), len(uni), skipped), flush=True)
 
     rows = []
+    closes_map = {}   # code -> (最后一根K线日期, 近31日收盘价)，供强关联计算
     CYC = {k: defaultdict(int) for k in ("zt", "dt", "up", "tot", "lb")}
 
     IND_AMT = defaultdict(lambda: defaultdict(float))   # 行业 -> 日期 -> 成交额
@@ -3140,6 +3263,11 @@ def main():
                 or not isinstance(bars[-1], (list, tuple)) or not bars[-1]
                 or str(bars[-1][0]) < "2020"):
             return False
+        try:
+            closes_map[s["code"]] = (str(bars[-1][0]),
+                                     [float(b[2]) for b in bars[-31:]])
+        except Exception:
+            pass
         accum(bars, s["code"])
         r = analyse(bars)
         if r and r["date"] == bars[-1][0]:
@@ -3253,8 +3381,29 @@ def main():
         r["track"] = "R"
     print("买入标签 %d / 风险标签 %d" % (len(rows), len(risk)), flush=True)
 
+    # ---------- 剔除非当日信号 ----------
+    # 部分股票的 K 线会被行情源滞后一交易日返回，analyse 的 date 取最后一根
+    # K 线日期，无法自证新鲜度。目标交易日取全部信号中的最新日期，
+    # 日期不一致的信号一律剔除，避免昨日突破混进今日起爆榜。
+    trade_date = max((r["date"] for r in rows + risk),
+                     default=bjnow().strftime("%Y-%m-%d"))
+    stale_dropped = sum(1 for r in rows + risk if r["date"] != trade_date)
+    if stale_dropped:
+        print("剔除非当日信号 %d 只（目标交易日 %s）" % (stale_dropped, trade_date),
+              flush=True)
+        rows = [r for r in rows if r["date"] == trade_date]
+        risk = [r for r in risk if r["date"] == trade_date]
+        if not err and stale_dropped >= max(1, len(rows) + len(risk)):
+            err = ("行情源更新滞后：%d 只信号日期非 %s 已剔除，本次榜单偏薄"
+                   % (stale_dropped, trade_date))
     rows.sort(key=lambda x: (-x["score"], -x["vol_ratio"]))
-    trade_date = max((r["date"] for r in rows), default=bjnow().strftime("%Y-%m-%d"))
+
+    # ---------- 强关联标的（情绪共同体量化）----------
+    try:
+        n_links = strong_links(rows[:200], closes_map, name_of, ind_map, trade_date)
+        print("强关联计算 %d 只（关联池 %d 只）" % (n_links, len(closes_map)), flush=True)
+    except Exception as e:
+        print("强关联计算失败(忽略): %r" % (e,), flush=True)
 
     # ---------------- 涨停池 / 连板梯队 / 催化 / 情绪 ----------------
     dstr = bjnow().strftime("%Y%m%d")
@@ -3305,9 +3454,22 @@ def main():
             r["ztj"] = t["hd"]
         if t.get("seal"):
             r["seal"] = t["seal"]
-        if zz is not None and z is None:
+        if zz is not None and z is None and "炸板" not in r["tags"]:
             r["tags"].append("炸板")
             r["score"] = r.get("score", 0) - 2
+
+    # ---------- 二次分流：ST / 负分不进起爆榜 ----------
+    def _to_risk(r):
+        return "ST" in (r.get("name") or "").upper() or r.get("score", 0) <= 0
+    moved = [r for r in rows if _to_risk(r)]
+    if moved:
+        rows = [r for r in rows if not _to_risk(r)]
+        for r in moved:
+            r["track"] = "R"
+        risk = moved + risk
+        rows.sort(key=lambda x: (-x["score"], -x["vol_ratio"]))
+        print("二次分流 %d 只进风险榜（ST/负分），起爆榜剩 %d" % (len(moved), len(rows)),
+              flush=True)
 
     def grade(x):
         lb = int(x.get("lbc") or 1)
@@ -3636,10 +3798,10 @@ def main():
     except Exception as e:
         print("  早盘解读失败 %s" % e, flush=True)
 
-    lhb_date, lhb_rows, lhb_top, lhb_drank = "", [], [], []
+    lhb_date, lhb_rows, lhb_top, lhb_drank, lhb_watch = "", [], [], [], []
     lhb_b = {}
     try:
-        lhb_date, lhb_rows, lhb_top, lhb_drank = lhb_latest(dstr)
+        lhb_date, lhb_rows, lhb_top, lhb_drank, lhb_watch = lhb_latest(dstr)
         lhb_b = lhb_brief(lhb_rows)
         print("  龙虎榜 %d 只（强信号 %d / 游资 %d / 机构 %d）"
               % (len(lhb_rows), len(lhb_top), lhb_b.get("youzi", 0), lhb_b.get("jigou", 0)), flush=True)
@@ -3702,15 +3864,21 @@ def main():
                    ths_desc=tdet,
                    core=[r for r in rows if any(t in r["tags"] for t in
                          ("底共振", "生命线", "平台强破", "平台中破"))
+                         and r.get("score", 0) >= 2 and "炸板" not in r["tags"]
                          and "ST" not in (r.get("name") or "").upper()][:60],
                    pits=[r for r in rows if "坑" in r["tags"]
                          and "ST" not in (r.get("name") or "").upper()][:80],
                    lhb=lhb_rows, lhb_top=lhb_top[:40], lhb_brief=lhb_b,
-                   lhb_dept=lhb_drank, lhb_date=lhb_date,
-                   fetch_ok=ok_fetch, fetch_total=len(uni), error=err)
+                   lhb_dept=lhb_drank, lhb_watch=lhb_watch, lhb_date=lhb_date,
+                   fetch_ok=ok_fetch, fetch_total=len(uni),
+                   stale_dropped=stale_dropped, error=err)
     js = json.dumps(payload, ensure_ascii=False)
-    open(os.path.join(DOCS, "data.json"), "w", encoding="utf-8").write(js)
-    open(os.path.join(DOCS, "data.js"), "w", encoding="utf-8").write("window.__DATA__=" + js + ";")
+    # 先写临时文件再原子替换，避免写一半被提交/读取
+    for fname, text in (("data.json", js), ("data.js", "window.__DATA__=" + js + ";")):
+        tmp = os.path.join(DOCS, fname + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, os.path.join(DOCS, fname))
     print("signals %d  temp %.1f%%" % (len(rows), payload["market"]["temp"]), flush=True)
 
 
@@ -3728,19 +3896,19 @@ if __name__ == "__main__":
             import traceback
             print("!!!!! scan_cloud 主流程崩溃，完整 traceback 如下 !!!!!", flush=True)
             traceback.print_exc()
-            # 崩了也要留一份 data.json，否则整个 workflow 红叉 + 页面空白
+            # 崩溃时绝不覆盖上一份正常 data.json/data.js：
+            # 只把失败原因写进 status.json，页面继续展示上次成功结果，
+            # workflow 因非 0 退出而红叉告警、不提交。
             try:
                 now = bjnow()
-                err = dict(
-                    trade_date=now.strftime("%Y-%m-%d"),
+                status = dict(
+                    ok=False,
                     updated=now.strftime("%Y-%m-%d %H:%M:%S"),
-                    universe=0, boom=[], auction=[], mode="", error="扫描崩溃：" +
+                    error="扫描崩溃：" +
                     (traceback.format_exc().strip().splitlines() or ["未知"])[-1][:200])
-                js = json.dumps(err, ensure_ascii=False)
-                io.open(os.path.join(DOCS, "data.json"), "w", encoding="utf-8").write(js)
-                io.open(os.path.join(DOCS, "data.js"), "w", encoding="utf-8").write(
-                    "window.__DATA__=" + js + ";")
-                print("已写入占位 data.json（带 error 字段）", flush=True)
+                io.open(os.path.join(DOCS, "status.json"), "w", encoding="utf-8").write(
+                    json.dumps(status, ensure_ascii=False))
+                print("已写入 status.json，保留上一份正常数据", flush=True)
             except Exception:
                 pass
             sys.exit(1)
