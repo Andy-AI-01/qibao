@@ -4124,6 +4124,95 @@ def merge_ledgers(remote_ledger, local_ledger):
     return base
 
 
+def _cycle_stage(z_, d_, r_):
+    """情绪周期阶段判定：先判高潮/强势，再判冰点（涨停>=60 的日不判冰点）。"""
+    if z_ >= 90 or r_ >= 80:
+        return "高潮"
+    if r_ <= 20 or (d_ >= 20 and z_ < 60 and r_ < 50):
+        return "冰点"
+    if z_ >= 60:
+        return "发酵"
+    if d_ <= 10 and z_ >= 50:
+        return "启动"
+    return "退潮"
+
+
+def reclassify_stage_payload(d):
+    """按当前口径重算 cycle/stage 及依赖 stage 的字段（休市跳过重扫时也要生效）。"""
+    if not isinstance(d, dict):
+        return False
+    cy = d.get("cycle")
+    if not isinstance(cy, list) or not cy:
+        return False
+    changed = False
+    for x in cy:
+        if not isinstance(x, dict):
+            continue
+        try:
+            st = _cycle_stage(int(x.get("zt") or 0), int(x.get("dt") or 0), float(x.get("temp") or 0))
+        except Exception:
+            continue
+        if x.get("st") != st:
+            x["st"] = st
+            changed = True
+    stage = cy[-1].get("st") or d.get("stage") or ""
+    if d.get("stage") != stage:
+        d["stage"] = stage
+        changed = True
+    br = d.get("brief")
+    if isinstance(br, dict):
+        tone = {"高潮": "r", "发酵": "r", "启动": "y", "冰点": "g", "退潮": "g"}.get(stage, "y")
+        mood = {"高潮": "情绪高潮", "发酵": "发酵中", "启动": "启动期",
+                "冰点": "情绪冰点", "退潮": "退潮期"}.get(stage, "盘面")
+        adv_base = {"冰点": "冰点期只做首板低吸，不接飞刀；等涨停家数回到 60 家以上再动手。",
+                    "启动": "启动期可试仓，优先最强主线的龙一龙二，仓位半仓以内。",
+                    "发酵": "发酵期是主升段，龙头二板可打，回踩不破 5 日线就拿着。",
+                    "高潮": "高潮期只卖不买，次日冲高兑现，别在最热的时候接最后一棒。",
+                    "退潮": "退潮期只做最强、次日必走；破 20 日线的一律清。"}.get(stage, "轻仓试错，等主线确立。")
+        rotor = br.get("rotor") or ""
+        if rotor in ("电风扇", "多点轮动"):
+            adv = adv_base + " 轮动%s，只做低吸不追涨。" % rotor
+        elif rotor == "混沌无主线":
+            adv = adv_base + " 今日无主线，空仓等信号。"
+        else:
+            adv = adv_base
+        for k, v in (("stage", stage), ("tone", tone), ("mood", mood), ("advice", adv)):
+            if br.get(k) != v:
+                br[k] = v
+                changed = True
+    grp = d.get("group")
+    if isinstance(grp, dict) and grp.get("stage") != stage:
+        grp["stage"] = stage
+        changed = True
+    pk = d.get("picks")
+    if isinstance(pk, list):
+        for p in pk:
+            if not isinstance(p, dict):
+                continue
+            rs = p.get("reasons")
+            had_down = False
+            if isinstance(rs, list):
+                nrs = []
+                for r in rs:
+                    if isinstance(r, str) and r.startswith("情绪") and r.endswith("期，降级"):
+                        had_down = True
+                    else:
+                        nrs.append(r)
+                if had_down:
+                    p["reasons"] = nrs
+                    changed = True
+            if had_down and stage not in ("冰点", "退潮"):
+                try:
+                    sc = float(p.get("score") or 0)
+                except Exception:
+                    sc = 0
+                lv = "强烈推荐" if sc >= 8 else ("推荐" if sc >= 6 else ("观察" if sc >= 4 else "回避"))
+                if p.get("level") != lv:
+                    p["level"] = lv
+                    changed = True
+    return changed
+
+
 def main():
     _reset_source_state()
     now = bjnow()
@@ -4142,6 +4231,10 @@ def main():
     if is_premarket and prev_data.get("trade_date") and not prev_data.get("error"):
         print("  盘前模式（%s）：保留上一交易日 %s 定稿数据，仅刷新盘前解读"
               % (now.strftime("%H:%M"), prev_data.get("trade_date")), flush=True)
+        try:
+            reclassify_stage_payload(prev_data)
+        except Exception as e:
+            print("  盘前重算情绪周期失败 %s" % e, flush=True)
         try:
             prev_data["pre"] = premarket()
             print("  盘前解读 外盘%d 要闻%d 昨日涨停%d"
@@ -4187,6 +4280,19 @@ def main():
             and not prev_data.get("error")):
         print("  今日休市（指数最新交易日 %s < 今日 %s，且已定稿），跳过扫描与覆盖"
               % (trend["date"], today_str), flush=True)
+        # 休市不重扫，但按最新规则重算情绪周期并写回，避免口径变更后页面停在旧结论
+        try:
+            if reclassify_stage_payload(prev_data):
+                prev_data["updated"] = bjnow().strftime("%Y-%m-%d %H:%M:%S")
+                js = json.dumps(prev_data, ensure_ascii=False)
+                for fname, text in (("data.json", js), ("data.js", "window.__DATA__=" + js + ";")):
+                    tmp = os.path.join(DOCS, fname + ".tmp")
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.write(text)
+                    os.replace(tmp, os.path.join(DOCS, fname))
+                print("  情绪周期按新规则重算并写回 data.json/data.js", flush=True)
+        except Exception as e:
+            print("  休市重算情绪周期失败：%s" % e, flush=True)
         return
 
     uni = universe()
@@ -4562,18 +4668,7 @@ def main():
             t_ = CYC["tot"][k]
             r_ = round(100.0 * CYC["up"][k] / max(1, t_), 1)
             l_ = CYC["lb"][k]
-        # 判定优先级：先判高潮/强势，再判冰点；避免「涨停83 / 上涨占比81.6% / 跌停28」
-        # 这种普涨日被 d_>=20 误判成冰点（同时 涨停≥60 的回升日也不该算冰点）。
-        if z_ >= 90 or r_ >= 80:
-            st = "高潮"
-        elif r_ <= 20 or (d_ >= 20 and z_ < 60 and r_ < 50):
-            st = "冰点"
-        elif z_ >= 60:
-            st = "发酵"
-        elif d_ <= 10 and z_ >= 50:
-            st = "启动"
-        else:
-            st = "退潮"
+        st = _cycle_stage(z_, d_, r_)
         cycle.append(dict(d=k, zt=z_, dt=d_, lb=l_, temp=r_, st=st))
     stage = cycle[-1]["st"] if cycle else ""
 
