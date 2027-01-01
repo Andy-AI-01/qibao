@@ -5,10 +5,13 @@ on:
     # 盘前一次（UTC 00:40 = 北京 08:40），跑出「盘前解读」
     - cron: '40 0 * * 1-5'
     # 注意：09:25 的竞价采集由 auction.yml 独占（独立 concurrency 组，不会被本工作流挡）
-    # 09:30 的兜底不需要单独 cron —— 下面 */15 1-6 在 UTC 01:30 必然触发，
-    # 且 auction 步骤的 923-931 时间窗会命中，等于天然兜底。（原先多写一条 30 1 会重复跑）
-    # 盘中每 15 分钟（UTC 01:00-06:45 = 北京 09:00-14:45）
-    - cron: '*/15 1-6 * * 1-5'
+    # 09:30 的兜底由下方 30,45 1 触发，且 do_auction 会跳过已有今日有效竞价数据的覆盖
+    # 盘中上午（北京 09:30-11:30，跳过 09:00/09:15 盘前与 11:45-12:45 午休）
+    - cron: '30,45 1 * * 1-5'
+    - cron: '*/15 2 * * 1-5'
+    - cron: '0,15,30 3 * * 1-5'
+    # 盘中下午（UTC 05:00-06:45 = 北京 13:00-14:45）
+    - cron: '*/15 5-6 * * 1-5'
     # 收盘瞬间（UTC 07:00 = 北京 15:00），拿当日收盘价
     - cron: '0 7 * * 1-5'
     # 收盘后定稿（UTC 07:35 = 北京 15:35）
@@ -66,19 +69,35 @@ jobs:
             exit 1
           fi
           echo "OK size=$(wc -c < docs/data.json)"
-          # error 字段正常时为空字符串，只在非空时告警（旧写法 grep '"error"' 恒命中）
+          # error 字段正常时为空字符串，非空或抓取成功率不足 50% 时阻断提交
           python - <<'PY'
-          import json, collections
+          import json, sys
           d = json.load(open('docs/data.json', encoding='utf-8'))
           td = d.get('trade_date')
           stale = sum(1 for k in ('boom', 'risk') for r in (d.get(k) or []) if r.get('date') != td)
-          print('trade_date=%s boom=%d risk=%d stale=%d stale_dropped=%s error=%s' % (
-              td, len(d.get('boom') or []), len(d.get('risk') or []), stale,
+          fok = int(d.get('fetch_ok') or 0)
+          ftot = int(d.get('fetch_total') or 0)
+          print('trade_date=%s boom=%d risk=%d fetch=%d/%d stale=%d stale_dropped=%s error=%s' % (
+              td, len(d.get('boom') or []), len(d.get('risk') or []), fok, ftot, stale,
               d.get('stale_dropped'), (d.get('error') or '')[:160]))
           if stale:
               print('::warning::榜单混入 %d 只非当日信号' % stale)
+          if ftot > 0 and fok / ftot < 0.5:
+              print('::error::抓取成功率过低（%d/%d），阻断推送与提交以保护线上数据' % (fok, ftot))
+              sys.exit(1)
           if d.get('error'):
-              print('::warning::data.json 带 error（抓取不完整），页面会显示红条')
+              print('::error::data.json 带 error（%s），阻断推送与提交以保护线上数据' % (d.get('error') or '')[:160])
+              sys.exit(1)
+          import os
+          if os.path.exists('docs/ledger.json'):
+              ld = json.load(open('docs/ledger.json', encoding='utf-8'))
+              if not isinstance(ld, dict) or not isinstance(ld.get('records'), list) or not isinstance(ld.get('summary'), list):
+                  print('::error::docs/ledger.json 结构异常，阻断提交以保护线上账本')
+                  sys.exit(1)
+              ov = ld.get('overview') or {}
+              print('ledger records=%d types=%d dates=%d untradable=%d' % (
+                  len(ld.get('records') or []), len(ld.get('summary') or []),
+                  int(ov.get('unique_dates') or 0), int(ov.get('untradable_open_count') or 0)))
           PY
 
       - name: push
@@ -88,10 +107,13 @@ jobs:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
-          # 只在收盘定稿前后推（北京时间 15:25-16:15），盘中每 15 分钟那次不推
+          # 只在 15:35 收盘定稿轮推送（排除 15:00 那轮慢跑落入窗口导致的重复推送）
           H=$((10#$(TZ=Asia/Shanghai date +%H%M)))
-          if [ "$H" -ge 1525 ] && [ "$H" -le 1615 ]; then
+          if [ "$EVENT_SCHEDULE" = "0 7 * * 1-5" ]; then
+            echo "15:00 close run, skip push (wait for 15:35 final)"
+          elif [ "$H" -ge 1535 ] && [ "$H" -le 1630 ]; then
             python scan_cloud.py --push || echo "push failed (not fatal)"
           else
             echo "not push window ($H), skip"
@@ -107,16 +129,33 @@ jobs:
           if [ "$AUCTION_UPDATED" = "true" ]; then
             generated_files+=(docs/auction.json)
           fi
+          for cache_f in docs/industry.json docs/scon.json docs/ledger.json; do
+            if [ -s "$cache_f" ]; then
+              generated_files+=("$cache_f")
+            fi
+          done
           mkdir -p /tmp/keep
           for f in "${generated_files[@]}"; do
             [ -f "$f" ] && cp "$f" "/tmp/keep/$(echo $f | tr '/' '_')" || true
           done
           for i in 1 2 3 4 5; do
-            git fetch --depth=1 origin main || true
-            git reset --hard origin/main || true
+            if ! git fetch --depth=1 origin main; then
+              echo "git fetch failed (attempt $i)"
+              sleep 5
+              continue
+            fi
+            if ! git reset --hard origin/main; then
+              echo "git reset failed (attempt $i)"
+              sleep 5
+              continue
+            fi
             for f in "${generated_files[@]}"; do
               b="/tmp/keep/$(echo $f | tr '/' '_')"
-              [ -f "$b" ] && cp "$b" "$f" || true
+              if [ "$f" = "docs/ledger.json" ] && [ -s "docs/ledger.json" ] && [ -s "$b" ]; then
+                python scan_cloud.py --merge-ledger docs/ledger.json "$b" docs/ledger.json
+              else
+                [ -f "$b" ] && cp "$b" "$f" || true
+              fi
             done
             git add "${generated_files[@]}" 2>/dev/null || true
             if git diff --staged --quiet; then
