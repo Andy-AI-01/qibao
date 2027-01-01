@@ -6,7 +6,7 @@
   python scan_cloud.py --auction  # 采集集合竞价（9:15~9:40）
 输出：docs/data.json / docs/data.js / docs/auction.json
 """
-import os, sys, io, json, time, re, urllib.request, urllib.parse, datetime
+import os, sys, io, json, time, re, urllib.request, urllib.parse, datetime, threading, statistics
 from collections import deque, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -19,19 +19,50 @@ HDR = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.
 BARS = 200
 WORKERS = 10
 RETRY_WORKERS = 8
-KLINE_TIMEOUT = 2.5
-RETRY_TIMEOUT = 3.0
+KLINE_TIMEOUT = 5.0
+RETRY_TIMEOUT = 6.0
 MIN_UNIVERSE = 1000  # 远低于全市场规模，用于拦截接口中断造成的残缺扫描
 
 
-def get(url, enc="utf-8", tries=2, timeout=25):
+def get(url, enc="utf-8", tries=2, timeout=25, headers=None):
+    hdr = headers or HDR
     for i in range(tries):
         try:
             return urllib.request.urlopen(
-                urllib.request.Request(url, headers=HDR), timeout=timeout).read().decode(enc, "ignore")
+                urllib.request.Request(url, headers=hdr), timeout=timeout).read().decode(enc, "ignore")
         except Exception:
-            time.sleep(0.5 * (i + 1))
+            if i + 1 < tries:
+                time.sleep(0.5 * (i + 1))
     return None
+
+
+# ---------------- 数据源健康度与备用降级记录 ----------------
+_SRC_LOCK = threading.Lock()
+_KLINE_FAIL_STREAK = {"tx": 0, "em": 0}
+_SOURCE_FALLBACKS = []
+
+
+def _reset_source_state():
+    with _SRC_LOCK:
+        _KLINE_FAIL_STREAK["tx"] = 0
+        _KLINE_FAIL_STREAK["em"] = 0
+        _SOURCE_FALLBACKS.clear()
+
+
+def _note_fallback(msg):
+    with _SRC_LOCK:
+        if msg not in _SOURCE_FALLBACKS:
+            _SOURCE_FALLBACKS.append(msg)
+
+
+def _kline_mark(src, ok):
+    if src not in _KLINE_FAIL_STREAK:
+        return
+    with _SRC_LOCK:
+        if ok:
+            _KLINE_FAIL_STREAK[src] = 0
+        else:
+            _KLINE_FAIL_STREAK[src] += 1
 
 
 # ---------------- 高效滚动计算 ----------------
@@ -65,14 +96,64 @@ def ema(x, n):
 
 
 # ---------------- 数据源 ----------------
+def _universe_em():
+    """备用股票清单（东财 clist 分页）：仅在新浪列表主源失败时降级使用"""
+    out, seen = [], set()
+    bad_streak = 0
+    for page in range(1, 70):
+        u = ("https://push2.eastmoney.com/api/qt/clist/get?pn=%d&pz=100&po=1&np=1"
+             "&fltt=2&invt=2&fid=f12&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
+             "&fields=f12,f13,f14,f20" % page)
+        t = em_get(u, timeout=15, tries=2)
+        arr = None
+        if t:
+            try:
+                data = (json.loads(t) or {}).get("data") or {}
+                diff = data.get("diff")
+                if isinstance(diff, list):
+                    arr = diff
+                elif diff is None:
+                    arr = []
+            except Exception:
+                arr = None
+        if arr is None:
+            bad_streak += 1
+            if bad_streak >= 3:
+                raise RuntimeError("东财备用股票列表连续 %d 页失败，已获取 %d 只" % (bad_streak, len(out)))
+            continue
+        bad_streak = 0
+        if not arr:
+            break
+        for d in arr:
+            c = str(d.get("f12") or "").strip()
+            nm = str(d.get("f14") or "").strip()
+            if not c or c in seen or c[0] in ("4", "8", "9") or "退" in nm:
+                continue
+            seen.add(c)
+            mkt = 1 if int(d.get("f13") or 0) == 1 else 0
+            try:
+                # 东财 f20 为总市值(元)，折算为万元对齐新浪 mktcap 口径
+                cap = float(d.get("f20") or 0) / 1e4
+            except Exception:
+                cap = 0.0
+            out.append({"code": c, "market": mkt, "name": nm, "cap": cap})
+        if len(arr) < 100:
+            break
+        time.sleep(0.05)
+    out.sort(key=lambda item: item["cap"], reverse=True)
+    print("  [备用源-东财] 股票清单 %d 只" % len(out), flush=True)
+    return out
+
+
 def universe():
-    """股票清单（新浪 hs_a 分页）
+    """股票清单（主源：新浪 hs_a 分页；失败时自动降级东财备用源）
     单页最多重试 3 轮；暂时失败先记录并继续翻页，最后重试孤立失败页。
-    仍有缺页时中止，避免把不完整股票池发布成全市场结果。"""
+    仍有缺页时尝试备用源，两源均不足则中止，避免发布不完整股票池。"""
     out, seen = [], set()
     bad_streak = 0
     last_page = 0
     failed_pages = []
+    sina_err = None
 
     def add_records(records):
         for d in records:
@@ -89,67 +170,83 @@ def universe():
             out.append({"code": c, "market": 1 if sym.startswith("sh") else 0,
                         "name": nm, "cap": cap})
 
-    for page in range(1, 80):
-        u = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-             "Market_Center.getHQNodeData?page=%d&num=100&sort=mktcap&asc=0&node=hs_a" % page)
-        t, arr = None, None
-        for attempt in range(3):
-            t = get(u, enc="gbk")
-            if t is not None:
-                break
-            time.sleep(0.8 * (attempt + 1))
-        if t is not None:
-            if t.strip() == "[]":
-                break
-            try:
-                parsed = json.loads(t)
-                if isinstance(parsed, list) and all(isinstance(d, dict) for d in parsed):
-                    arr = parsed
-                else:
-                    print("  股票列表第%d页格式异常，跳过" % page, flush=True)
-            except Exception as e:
-                print("  股票列表第%d页解析失败：%s，跳过" % (page, e), flush=True)
-        if arr is None:
-            bad_streak += 1
-            failed_pages.append(page)
-            print("  股票列表第%d页拿不到（连续失败 %d 页），已获取 %d 只"
-                  % (page, bad_streak, len(out)), flush=True)
-            if bad_streak >= 3:
-                raise RuntimeError("股票列表连续 %d 页失败，已获取 %d 只" % (bad_streak, len(out)))
-            continue
-        bad_streak = 0
-        last_page = page
-        if not arr:
-            break
-        add_records(arr)
-        time.sleep(0.05)
-    if failed_pages:
-        retry_failed = []
-        for page in failed_pages:
+    try:
+        for page in range(1, 80):
             u = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-                 "Market_Center.getHQNodeData?page=%d&num=100&sort=mktcap&asc=0&node=hs_a" % page)
-            arr = None
+                 "Market_Center.getHQNodeData?page=%d&num=100&sort=symbol&asc=1&node=hs_a" % page)
+            t, arr = None, None
             for attempt in range(3):
                 t = get(u, enc="gbk")
                 if t is not None:
-                    try:
-                        parsed = json.loads(t)
-                        if (isinstance(parsed, list) and parsed
-                                and all(isinstance(d, dict) for d in parsed)):
-                            arr = parsed
-                            break
-                        if isinstance(parsed, list) and not parsed:
-                            break
-                    except Exception:
-                        pass
+                    break
                 time.sleep(0.8 * (attempt + 1))
+            if t is not None:
+                if t.strip() == "[]":
+                    break
+                try:
+                    parsed = json.loads(t)
+                    if isinstance(parsed, list) and all(isinstance(d, dict) for d in parsed):
+                        arr = parsed
+                    else:
+                        print("  股票列表第%d页格式异常，跳过" % page, flush=True)
+                except Exception as e:
+                    print("  股票列表第%d页解析失败：%s，跳过" % (page, e), flush=True)
             if arr is None:
-                retry_failed.append(page)
+                bad_streak += 1
+                failed_pages.append(page)
+                print("  股票列表第%d页拿不到（连续失败 %d 页），已获取 %d 只"
+                      % (page, bad_streak, len(out)), flush=True)
+                if bad_streak >= 3:
+                    raise RuntimeError("股票列表连续 %d 页失败，已获取 %d 只" % (bad_streak, len(out)))
                 continue
+            bad_streak = 0
+            last_page = page
+            if not arr:
+                break
             add_records(arr)
-        if retry_failed:
-            raise RuntimeError("股票列表分页仍缺失：%s；已获取%d只" %
-                               (",".join(map(str, retry_failed)), len(out)))
+            time.sleep(0.05)
+        if failed_pages:
+            retry_failed = []
+            for page in failed_pages:
+                u = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                     "Market_Center.getHQNodeData?page=%d&num=100&sort=symbol&asc=1&node=hs_a" % page)
+                arr = None
+                for attempt in range(3):
+                    t = get(u, enc="gbk")
+                    if t is not None:
+                        try:
+                            parsed = json.loads(t)
+                            if (isinstance(parsed, list) and parsed
+                                    and all(isinstance(d, dict) for d in parsed)):
+                                arr = parsed
+                                break
+                            if isinstance(parsed, list) and not parsed:
+                                arr = []
+                                break
+                        except Exception:
+                            pass
+                    time.sleep(0.8 * (attempt + 1))
+                if arr is None:
+                    retry_failed.append(page)
+                    continue
+                add_records(arr)
+            if retry_failed:
+                raise RuntimeError("股票列表分页仍缺失：%s；已获取%d只" %
+                                   (",".join(map(str, retry_failed)), len(out)))
+    except Exception as e:
+        sina_err = e
+
+    if sina_err is not None:
+        print("  新浪股票列表主源异常（%s），切换东财备用源…" % sina_err, flush=True)
+        try:
+            em_out = _universe_em()
+            if len(em_out) >= MIN_UNIVERSE:
+                _note_fallback("universe:sina->em")
+                return em_out
+        except Exception as e2:
+            print("  东财备用股票列表也失败：%s" % e2, flush=True)
+        raise sina_err
+
     out.sort(key=lambda item: item["cap"], reverse=True)
     print("  股票清单 %d 只（翻到第 %d 页）" % (len(out), last_page), flush=True)
     return out
@@ -227,22 +324,30 @@ def _klines_sina(sym, timeout=25):
 
 
 def klines(sym, retry=False, with_source=False):
-    """双源交错；补抓时只做一次短超时请求，避免失败个股拖垮整轮扫描。"""
-    ALL = ("tx", "em", "sina")
-    h = sum(ord(ch) for ch in sym) % 3
-    sources = list(ALL[h:] + ALL[:h])          # 按代码散列错开，三个源均摊
-    if retry:
-        sources.reverse()
+    """双前复权源（腾讯/东财）交错；移除新浪不复权源避免除权跳空与盘中滞后。
+    支持源健康度动态避让（某源连续失败 >=25 次时暂置为次选，待恢复后归位）。
+    补抓时遍历全部前复权源并放宽超时，优先重试首轮最早失败的源。"""
+    ALL = ("tx", "em")
+    h = sum(ord(ch) for ch in sym) % len(ALL)
+    sources = list(ALL[h:] + ALL[:h])          # 按代码散列错开，双前复权源均摊
+    if not retry:
+        with _SRC_LOCK:
+            tx_bad = _KLINE_FAIL_STREAK["tx"] >= 25
+            em_bad = _KLINE_FAIL_STREAK["em"] >= 25
+        if tx_bad and not em_bad:
+            sources = ["em", "tx"]
+        elif em_bad and not tx_bad:
+            sources = ["tx", "em"]
     timeout = RETRY_TIMEOUT if retry else KLINE_TIMEOUT
-    for source in (sources[:1] if retry else sources):
+    for source in sources:
         if source == "em":
             bars = _klines_em(sym, tries=1, timeout=timeout)
-        elif source == "sina":
-            bars = _klines_sina(sym, timeout=timeout)
         else:
             bars = _klines_tx(sym, timeout=timeout)
         if isinstance(bars, (list, tuple)) and len(bars) >= 20:
+            _kline_mark(source, True)
             return (bars, source) if with_source else bars
+        _kline_mark(source, False)
     return (None, None) if with_source else None
 
 
@@ -291,29 +396,55 @@ def bjnow():
 
 
 def indexes():
-    """三大指数"""
-    t = get("https://qt.gtimg.cn/q=sh000001,sz399001,sz399006", enc="gbk")
+    """三大指数（主源：腾讯；失败自动降级东财备用源）"""
+    t = get("https://qt.gtimg.cn/q=sh000001,sz399001,sz399006", enc="gbk", tries=2, timeout=15)
     out = []
-    if not t:
+    if t:
+        for line in t.split(";"):
+            if "~" not in line:
+                continue
+            f = line.split("~")
+            if len(f) > 32 and f[2]:
+                try:
+                    out.append(dict(code=f[2], name=f[1], px=float(f[3]), chg=float(f[32] or 0)))
+                except Exception:
+                    pass
+    if len(out) >= 2:
         return out
-    for line in t.split(";"):
-        if "~" not in line:
-            continue
-        f = line.split("~")
-        if len(f) > 32 and f[2]:
-            try:
-                out.append(dict(code=f[2], name=f[1], px=float(f[3]), chg=float(f[32] or 0)))
-            except Exception:
-                pass
+    # 备用源：东财指数批量快照
+    u = ("https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2"
+         "&fields=f12,f14,f2,f3&secids=1.000001,0.399001,0.399006")
+    t2 = em_get(u, timeout=12, tries=2)
+    if t2:
+        try:
+            diff = (json.loads(t2).get("data") or {}).get("diff") or []
+            if isinstance(diff, dict):
+                diff = [diff]
+            em_out = []
+            for it in diff:
+                code = str(it.get("f12") or "")
+                name = str(it.get("f14") or "")
+                px = float(it.get("f2") or 0)
+                chg = float(it.get("f3") or 0)
+                if code and px > 0:
+                    em_out.append(dict(code=code, name=name, px=px, chg=chg))
+            if em_out:
+                _note_fallback("indexes:tx->em")
+                return em_out
+        except Exception:
+            pass
     return out
 
 
-def em_get(url, timeout=15):
-    try:
-        return urllib.request.urlopen(
-            urllib.request.Request(url, headers=HDR), timeout=timeout).read().decode("utf-8", "ignore")
-    except Exception:
-        return None
+def em_get(url, timeout=15, tries=2):
+    for i in range(tries):
+        try:
+            return urllib.request.urlopen(
+                urllib.request.Request(url, headers=EM_HDR), timeout=timeout).read().decode("utf-8", "ignore")
+        except Exception:
+            if i + 1 < tries:
+                time.sleep(0.3 * (i + 1))
+    return None
 
 
 ZT_UT = "7eea3edcaed734bea9cbfc24409ed989"
@@ -649,7 +780,11 @@ def lhb_watch(seats, name_map):
                     kk = (code, key)
                     if kk not in cells:
                         cells[kk] = dict(c=code, n=name_map.get(code, code),
-                                         amt=round(amt), s="买" if key == "buy" else "卖")
+                                         amt=amt, s="买" if key == "buy" else "卖")
+                    else:
+                        cells[kk]["amt"] += amt
+        for cell in cells.values():
+            cell["amt"] = round(cell["amt"])
         items = sorted(cells.values(), key=lambda x: -x["amt"])
         out.append(dict(kw=kw, label=label, hit=bool(items),
                         net=round(buy - sell), buy=round(buy), sell=round(sell),
@@ -683,6 +818,8 @@ def lhb_dept_rank(seats, name_map, top=20):
                 if cell is None:
                     a["_cells"][kk] = dict(c=code, n=nm, amt=amt,
                                            s="买" if key == "buy" else "卖")
+                else:
+                    cell["amt"] += amt
     for a in agg.values():
         a["net"] = round(a["buy"] - a["sell"])
         a["buy"] = round(a["buy"])
@@ -755,20 +892,18 @@ def lhb_today(date_str):
     # 同一只股票可能因多个原因上榜（涨幅榜+换手榜），按 code 去重
     # 规则：保留净买占比绝对值最大的一行，上榜原因合并
     best = {}
+    whys = defaultdict(list)
     for r in raw:
         cc = str(r.get("SECURITY_CODE") or "")
         if not cc:
             continue
         nr = _fl(r.get("DEAL_NET_RATIO"))
         w = _short_why(r.get("EXPLANATION"))
+        if w and w not in whys[cc]:
+            whys[cc].append(w)
         if cc in best:
-            o = best[cc]
-            if abs(nr) > abs(_fl(o.get("DEAL_NET_RATIO"))):
-                o["_why2"] = o.pop("_why2", w)
+            if abs(nr) > abs(_fl(best[cc].get("DEAL_NET_RATIO"))):
                 best[cc] = r
-                best[cc]["_why2"] = o.get("_why2")
-            elif w not in (best[cc].get("_why2") or ""):
-                best[cc]["_why2"] = (best[cc].get("_why2") or "") + "/" + w
         else:
             best[cc] = r
     raw = list(best.values())
@@ -808,7 +943,7 @@ def lhb_today(date_str):
                          chg=round(_fl(r.get("CHANGE_RATE")), 2),
                          net=round(net, 0), nrat=round(nrat, 2), brat=round(brat, 2),
                          org=org, seat=seat,
-                         why=(_short_why(r.get("EXPLANATION")) + (r.get("_why2") or "")),
+                         why="/".join(whys.get(code) or [_short_why(r.get("EXPLANATION"))]),
                          hs=round(hs, 2),
                          buy=round(_fl(r.get("BILLBOARD_BUY_AMT")) / 1e4, 0),
                          sell=round(_fl(r.get("BILLBOARD_SELL_AMT")) / 1e4, 0),
@@ -896,22 +1031,25 @@ def lhb_latest(dstr=None, back=4):
 
 def do_lhb():
     """单独跑一次龙虎榜，写 docs/lhb.json（每晚 20:00 由 lhb.yml 触发，约 10 秒）"""
-    out = {}
+    p = os.path.join(DOCS, "lhb.json")
     try:
         trade_date, rows, top, dr, watch = lhb_latest()
-        b = lhb_brief(rows)
-        out = dict(trade_date=trade_date, rows=rows, top=top[:40],
-                   brief=b, dept=dr, watch=watch, n=len(rows),
-                   ts=bjnow().strftime("%Y-%m-%d %H:%M:%S"))
-        print("龙虎榜 %s：上榜 %d 只 / 强信号 %d / 营业部 %d"
-              % (trade_date or "无", len(rows), len(top), len(dr)), flush=True)
     except Exception as e:
-        print("龙虎榜失败 %s" % e, flush=True)
-        out = dict(trade_date="", rows=[], top=[], brief={}, dept=[], watch=[], n=0,
-                   ts=bjnow().strftime("%Y-%m-%d %H:%M:%S"), error=str(e))
-    p = os.path.join(DOCS, "lhb.json")
-    with open(p, "w", encoding="utf-8") as f:
+        print("龙虎榜失败（保留旧 lhb.json）：%s" % e, flush=True)
+        sys.exit(1)
+    if not rows:
+        print("龙虎榜返回空数据（保留旧 lhb.json）", flush=True)
+        sys.exit(1)
+    b = lhb_brief(rows)
+    out = dict(trade_date=trade_date, rows=rows, top=top[:40],
+               brief=b, dept=dr, watch=watch, n=len(rows),
+               ts=bjnow().strftime("%Y-%m-%d %H:%M:%S"))
+    print("龙虎榜 %s：上榜 %d 只 / 强信号 %d / 营业部 %d"
+          % (trade_date or "无", len(rows), len(top), len(dr)), flush=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(out, ensure_ascii=False))
+    os.replace(tmp, p)
     print("  写入 %s (%d 字节)" % (p, os.path.getsize(p)), flush=True)
 
 
@@ -995,15 +1133,11 @@ def ths_zt_detail(d):
 ZODIAC = "鼠牛虎兔龙蛇马羊猴鸡狗猪"
 NUM_CHARS = "三四五六七八九一二"
 PLAY_CHARS = ("麒麟", "凤凰", "锂", "熊", "鹰")  # 只留罕见字，常规字噪音太大
-# 常见谐音/影射梗（可自行扩充 docs/playwords.json）
+# 常见谐音/影射梗（时效性热梗建议在 docs/playwords.json 中维护）
 DEFAULT_KW = [
     dict(kw="川大智胜", group="谐音梗·特朗普", pos="any"),
-    dict(kw="哈尔斯", group="谐音梗·哈里斯", pos="any"),
-    dict(kw="登云", group="谐音梗·拜登", pos="any"),
     dict(kw="海能达", group="谐音梗·还能打", pos="any"),
-    dict(kw="澳柯玛", group="谐音梗·奥巴马", pos="any"),
     dict(kw="三羊马", group="谐音梗·三羊开泰", pos="any"),
-    dict(kw="兔宝宝", group="谐音梗·兔年", pos="any"),
 ]
 
 
@@ -1243,13 +1377,50 @@ def industry_map(uni):
     return out
 
 
-def snapshot(syms):
-    raw = {}
+def _snapshot_em_chunk(chunk):
+    """东财批量快照备用源（单批 <=100 只）"""
+    secids = ",".join(_secid(s) for s in chunk)
+    u = ("https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2"
+         "&fields=f12,f2,f18,f17,f5,f6,f3,f8,f15,f16&secids=" + secids)
+    t = em_get(u, timeout=12, tries=2)
+    if not t:
+        return {}
+    got = {}
+    try:
+        diff = (json.loads(t).get("data") or {}).get("diff") or []
+        if isinstance(diff, dict):
+            diff = [diff]
+        for it in diff:
+            code = str(it.get("f12") or "").strip()
+            if not code:
+                continue
+            try:
+                px = float(it.get("f2") or 0)
+                prev = float(it.get("f18") or 0)
+                op = float(it.get("f17") or 0)
+                vol = float(it.get("f5") or 0)
+                amt = float(it.get("f6") or 0)
+                chg = float(it.get("f3") or 0)
+                tov = float(it.get("f8") or 0)
+                hi = float(it.get("f15") or 0)
+                lo = float(it.get("f16") or 0)
+                got[code] = dict(px=px, prev=prev, op=op, vol=vol, amt=amt,
+                                 chg=chg, tov=tov, hi=hi, lo=lo)
+            except Exception:
+                continue
+    except Exception:
+        return {}
+    return got
 
-    def work(chunk):
-        t = get("https://qt.gtimg.cn/q=" + ",".join(chunk), enc="gbk")
-        if not t:
-            return
+
+def snapshot(syms):
+    """全市场实时快照（主源：腾讯；失败分片重试后自动降级东财备用源）"""
+    raw = {}
+    lock = threading.Lock()
+    failed_chunks = []
+
+    def _parse_tx(t):
+        got = {}
         for line in t.split(";"):
             if "~" not in line:
                 continue
@@ -1257,7 +1428,7 @@ def snapshot(syms):
             if len(fl) < 40:
                 continue
             try:
-                raw[fl[2]] = dict(px=float(fl[3]), prev=float(fl[4]), op=float(fl[5]),
+                got[fl[2]] = dict(px=float(fl[3]), prev=float(fl[4]), op=float(fl[5]),
                                   vol=float(fl[6]), amt=float(fl[37] or 0) * 1e4,
                                   chg=float(fl[32] or 0),
                                   tov=float(fl[38] or 0),   # idx38 = 换手率(%)
@@ -1265,15 +1436,54 @@ def snapshot(syms):
                                   lo=float(fl[34] or 0))    # idx34 = 当日最低
             except Exception:
                 continue
+        return got
+
+    def work(chunk):
+        t = get("https://qt.gtimg.cn/q=" + ",".join(chunk), enc="gbk", tries=2, timeout=18)
+        got = _parse_tx(t) if t else {}
+        if got:
+            with lock:
+                raw.update(got)
+        else:
+            with lock:
+                failed_chunks.append(chunk)
 
     chunks = [syms[i:i + 60] for i in range(0, len(syms), 60)]
     with ThreadPoolExecutor(max_workers=12) as ex:
         list(ex.map(work, chunks))
+
+    if failed_chunks:
+        recovered_em = 0
+        for ch in failed_chunks:
+            # 先尝试东财备用源补抓缺失分片
+            got = _snapshot_em_chunk(ch)
+            if got:
+                raw.update(got)
+                recovered_em += len(got)
+        if recovered_em:
+            _note_fallback("snapshot:tx->em(%d)" % recovered_em)
     return raw
 
 
 # ---------------- 指标判定 ----------------
-def analyse(bars):
+def _code_limit(code):
+    """按股票代码前缀确定涨跌幅上限（10cm/20cm/30cm）"""
+    c_str = str(code or "").strip()
+    if c_str.startswith(("30", "68")):
+        return 1.20
+    if c_str.startswith(("4", "8", "92")):
+        return 1.30
+    return 1.10
+
+
+def _zt_price(prev_c, lim):
+    """按 A 股规则计算涨停价（精确到分）：北交所 30% 截断舍去，沪深 10%/20% 四舍五入"""
+    if lim >= 1.25:
+        return int(prev_c * lim * 100.0 + 1e-9) / 100.0
+    return int(prev_c * lim * 100.0 + 0.5 + 1e-9) / 100.0
+
+
+def analyse(bars, code=None):
     if len(bars) < 150:
         return None
     d = [b[0] for b in bars]
@@ -1285,11 +1495,30 @@ def analyse(bars):
     n = len(c)
     if min(c[-5:]) <= 0:
         return None
-    # 复权异常过滤：单日跳变超过 23% 说明前复权数据有问题
     for i in range(1, n):
         if c[i - 1] <= 0:
             return None
-        if abs(c[i] / c[i - 1] - 1) > 0.23:
+
+    # ---- 板性判定涨跌幅上限：优先按代码前缀区分 10cm / 20cm / 30cm ----
+    c_str = str(code or "").strip()
+    if c_str:
+        if c_str.startswith(("30", "68")):
+            lim = 1.20
+        elif c_str.startswith(("4", "8", "92")):
+            lim = 1.30
+        else:
+            lim = 1.10
+    else:
+        cgr = [0.0] * n
+        for i in range(1, n):
+            cgr[i] = c[i] / c[i - 1] - 1
+        mxg = max(cgr[max(1, n - 250):n])
+        lim = 1.30 if mxg > 0.25 else (1.20 if mxg > 0.15 else 1.10)
+
+    # 复权异常过滤：按板块涨跌幅联动阈值（20cm/10cm 为 23%，30cm 为 33%）
+    max_jump = 0.33 if lim >= 1.30 else 0.23
+    for i in range(1, n):
+        if abs(c[i] / c[i - 1] - 1) > max_jump:
             return None
 
     m5, m10, m20 = roll_mean(c, 5), roll_mean(c, 10), roll_mean(c, 20)
@@ -1317,14 +1546,9 @@ def analyse(bars):
     vbase = vb_at(t)
     hsx = v[t] / vbase if vbase > 0 else 99  # 量比 = 当日量 / 前20日均量
 
-    # ---- 板性反推涨停价（v13.4：ST 已 10%，只按涨幅分三档）----
-    cgr = [0.0] * n
-    for i in range(1, n):
-        cgr[i] = c[i] / c[i - 1] - 1
-    mxg = max(cgr[max(1, t - 249):t + 1])
-    lim = 1.30 if mxg > 0.25 else (1.20 if mxg > 0.15 else 1.10)
+    # ---- 涨停 / 首板判定（按板块准确限幅 + 精确四舍五入涨停价）----
     def zt_at(i):
-        return i >= 1 and c[i] >= round(c[i - 1] * lim * 100 + 0.5) / 100 - 0.010
+        return i >= 1 and c[i] >= _zt_price(c[i - 1], lim) - 0.010
     ztc = [zt_at(i) for i in range(n)]
     fb = [i >= 1 and ztc[i] and not ztc[i - 1] for i in range(n)]
 
@@ -1348,8 +1572,8 @@ def analyse(bars):
     hb = dif[t] > 0
     B2L = (A2 or B2) and hb and not BOOM
 
-    # ---- 二板 / 加仓 ----
-    C2 = chg >= 0.095 and chg_p >= 0.095 and hsx < 8
+    # ---- 二板 / 加仓（使用板块自适应涨停序列 ztc，防止 20cm 涨 9.6% 误判二板）----
+    C2 = ztc[t] and ztc[t - 1] and hsx < 8
     DUO = Z(m5, t) > Z(m10, t) > Z(m20, t) > Z(m60, t)
     UPX = Z(m5, t) > Z(m5, t - 1) and Z(m20, t) > Z(m20, t - 1) and Z(m60, t) > Z(m60, t - 1)
     ADDX = C2 and DUO and UPX and hsx < 8
@@ -1379,8 +1603,8 @@ def analyse(bars):
     BOX = (0 < plat_w <= 0.30 and c[t] > Z(hh60, t - 1)
            and v[t] >= Z(vma60, t - 1) * 2.5 and chg >= 0.04)
 
-    # ---- 首板平台突破（v13.2 掩码法）----
-    fbs = [i for i in range(max(1, t - 15), t + 1) if fb[i]]
+    # ---- 首板平台突破（v13.2 掩码法，不含突破当日 t 避免涨停突破被误杀）----
+    fbs = [i for i in range(max(1, t - 15), t) if fb[i]]
     BRK_STR = BRK_MID = P_WEAK = False
     if fbs:
         f = fbs[-1]
@@ -1403,7 +1627,7 @@ def analyse(bars):
                     BRK_MID = True
 
     # ---- 炸板 ----
-    ztj_t = round(c[t - 1] * lim * 100 + 0.5) / 100
+    ztj_t = _zt_price(c[t - 1], lim)
     ZBREAK = h[t] >= ztj_t - 0.010 and c[t] < ztj_t - 0.010
 
     # ---- 顶部预警（严格版：涨50% 且 站上120日高点90%）----
@@ -1486,7 +1710,7 @@ def analyse(bars):
                 if Z(hh120, t) > Z(ll120, t) else 50.0)
 
 
-def turnover_filter(rows):
+def turnover_filter(rows, snap=None):
     """用腾讯快照的真实换手率给 boom 行补 hs 并二次过滤。
 
     为什么需要它：K 线里只有量比，量比受"该股平时有多活跃"影响极大。
@@ -1496,15 +1720,16 @@ def turnover_filter(rows):
     """
     if not rows:
         return rows, 0, 0
-    syms = [_sym(r["code"]) for r in rows]
-    snap = {}
-    try:
-        snap = snapshot(syms)
-    except Exception:
-        pass
+    if snap is None:
+        syms = [_sym(r["code"]) for r in rows]
+        snap = {}
+        try:
+            snap = snapshot(syms)
+        except Exception:
+            pass
     kept, hot, cold = [], 0, 0
     for r in rows:
-        q = snap.get(_sym(r["code"])) or {}
+        q = snap.get(r["code"]) or snap.get(_sym(r["code"])) or {}
         tov = float(q.get("tov") or 0)
         r["hs"] = round(tov, 2)
         tg = r.get("tags") or []
@@ -1538,8 +1763,11 @@ def _sym(code):
 
 
 def _au_time_ok(now):
-    """竞价数据只在 9:24:30 - 9:31:00 之间可信"""
-    return (now.hour == 9 and 24 <= now.minute <= 31)
+    """竞价数据只在 9:24:30 - 9:30:10 之间可信（9:30 开盘后混入连续竞价成交额）"""
+    if now.hour != 9:
+        return False
+    sec = now.minute * 60 + now.second
+    return 24 * 60 + 30 <= sec <= 30 * 60 + 10
 
 
 def _dragon_verdict(pct, ar):
@@ -1649,11 +1877,31 @@ def em_prev_pool(base=None, back=6):
 def do_auction(uni=None):
     """9:25 集合竞价三判：空间龙量价 / 梯队晋级 / 资金是否认可"""
     now = bjnow()
+    au_path = os.path.join(DOCS, "auction.json")
+    today_str = now.strftime("%Y-%m-%d")
+    old_au = None
+    if os.path.exists(au_path):
+        try:
+            old_au = json.load(open(au_path, encoding="utf-8"))
+        except Exception:
+            old_au = None
+    if (isinstance(old_au, dict) and old_au.get("date") == today_str
+            and old_au.get("valid") and old_au.get("items")):
+        print("auction: 今日已有有效竞价数据（%s，%d 只），跳过覆盖"
+              % (old_au.get("time") or "", len(old_au["items"])), flush=True)
+        return old_au
+
+    def _save_au(obj):
+        tmp = au_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False))
+        os.replace(tmp, au_path)
+
     prev = now - datetime.timedelta(days=1)
     while prev.weekday() >= 5:
         prev -= datetime.timedelta(days=1)
     ps = prev.strftime("%Y%m%d")
-    out = dict(date=now.strftime("%Y-%m-%d"), time=now.strftime("%H:%M:%S"),
+    out = dict(date=today_str, time=now.strftime("%H:%M:%S"),
                prev=prev.strftime("%Y-%m-%d"), valid=False, items=[], dragon=None,
                dragons=[], ladder=[], follow=None, verdict=None, idx=[],
                message="")
@@ -1717,9 +1965,11 @@ def do_auction(uni=None):
             print("auction: 本地定稿回退失败 %s" % e)
     if not base:
         out["message"] = "未取到昨日涨停池（东财/同花顺/本地定稿均空）"
-        json.dump(out, open(os.path.join(DOCS, "auction.json"), "w", encoding="utf-8"),
-                  ensure_ascii=False)
-        print("auction: 昨日涨停池为空")
+        if isinstance(old_au, dict) and old_au.get("items"):
+            print("auction: 昨日涨停池为空，保留已有 auction.json 不覆写", flush=True)
+            return old_au
+        _save_au(out)
+        print("auction: 昨日涨停池为空", flush=True)
         return out
     filled = _fill_prev_amt(base)
     out["src"] = src
@@ -1740,9 +1990,11 @@ def do_auction(uni=None):
         rows.append(b)
     if not rows:
         out["message"] = "竞价快照为空（非交易时段或接口限流）"
-        json.dump(out, open(os.path.join(DOCS, "auction.json"), "w", encoding="utf-8"),
-                  ensure_ascii=False)
-        print("auction: 快照为空")
+        if isinstance(old_au, dict) and old_au.get("items"):
+            print("auction: 快照为空，保留已有 auction.json 不覆写", flush=True)
+            return old_au
+        _save_au(out)
+        print("auction: 快照为空", flush=True)
         return out
 
     rows.sort(key=lambda x: (-x["lb"], -x["ar"]))
@@ -1829,8 +2081,7 @@ def do_auction(uni=None):
         reasons.append("指数竞价：" + "、".join("%s%+.2f%%" % (i["name"], i["pct"]) for i in out["idx"]))
     out["verdict"] = dict(level=lvl, cls=cl, score=total, max=8, reasons=reasons,
                           parts=dict(dragon=d_score, ladder=l_score, follow=f_score))
-    json.dump(out, open(os.path.join(DOCS, "auction.json"), "w", encoding="utf-8"),
-              ensure_ascii=False)
+    _save_au(out)
     print("auction: 昨日涨停%d 采集%d 龙%s 总判%d/%d"
           % (len(base), len(rows), (dl[0]["name"] if dl else "-"), total, 8))
     return out
@@ -1890,8 +2141,10 @@ def news_index(news, chain):
             "hit": real_hit,
             "imp": imp,
         })
-    # 有链条的排前面，再按重要性、再按时间
+    # 有链条的排前面，再按重要性、再按时间；排序后重新编排顺序下标 i，前后端下标一致
     out.sort(key=lambda a: (-(1 if a["hit"] else 0), -a["imp"], -(a["ts"] or 0)))
+    for idx, item in enumerate(out):
+        item["i"] = idx
     return out
 
 
@@ -2053,7 +2306,7 @@ def _stage_of(ind):
     return "环节"
 
 
-def dyn_chains(news, ctop, tblk, ind_map, name_of, chgm, ind_top=None, min_n=2):
+def dyn_chains(news, ctop, tblk, ind_map, name_of, chgm, ind_top=None, min_n=2, prev_hot=None):
     """把今天在动的概念/板块 -> 按行业切环节 -> 组成产业链"""
     news = news or []
     out, seen_key = [], set()
@@ -2123,7 +2376,13 @@ def dyn_chains(news, ctop, tblk, ind_map, name_of, chgm, ind_top=None, min_n=2):
             reso = 3 if ncnt >= 4 else (2 if ncnt == 3 else (1 if ncnt == 2 else 0))
             chainlen = 2 if len(links) >= 4 else (1 if len(links) == 3 else 0)
             mkt = 2 if zt_all >= 4 else (1 if zt_all >= 2 else 0)
-            hard = min(12, pol + num + reso + chainlen + mkt + 1)
+            if not hs:
+                fresh = 0
+            elif prev_hot is not None:
+                fresh = 2 if key not in prev_hot else 1
+            else:
+                fresh = 1
+            hard = min(12, pol + num + reso + chainlen + mkt + fresh)
 
             seen_key.add(key)
             out.append({
@@ -2132,7 +2391,7 @@ def dyn_chains(news, ctop, tblk, ind_map, name_of, chgm, ind_top=None, min_n=2):
                 "score": hard,
                 "grade": "硬逻辑" if hard >= 9 else ("中等" if hard >= 6 else "弱"),
                 "dim": {"政策": pol, "数字": num, "共振": reso, "链长": chainlen,
-                        "市场": mkt, "新鲜": 1},
+                        "市场": mkt, "新鲜": fresh},
                 "news": [{"t": x.get("t"), "tm": x.get("tm"), "url": x.get("url")} for x in hs[:3]],
                 "links": links,
                 "trig": [key],
@@ -2145,7 +2404,7 @@ def dyn_chains(news, ctop, tblk, ind_map, name_of, chgm, ind_top=None, min_n=2):
 
 
 def chain_scan(news, ctop, scon=None, cand=None, indm=None, names=None, chgm=None,
-               today=None, all_mode=False):
+               today=None, all_mode=False, prev_hot=None):
     """news: [{t,s,tag,tm}]  ctop: concept_top[{name,n,max_lb,stocks[]}]"""
     news = news or []
     ctop = ctop or []
@@ -2244,8 +2503,13 @@ def chain_scan(news, ctop, scon=None, cand=None, indm=None, names=None, chgm=Non
         reso = 3 if ncnt >= 4 else (2 if ncnt == 3 else (1 if ncnt == 2 else 0))
         chainlen = 2 if len(links) >= 4 else (1 if len(links) == 3 else 0)
         mkt = 2 if zt_all >= 4 else (1 if zt_all >= 2 else 0)
-        fresh = 1  # 简化：默认 1，接历史新闻后改成真值
-        hard = pol + num + reso + chainlen + mkt + fresh
+        if not hs:
+            fresh = 0
+        elif prev_hot is not None:
+            fresh = 2 if ch["key"] not in prev_hot else 1
+        else:
+            fresh = 1
+        hard = min(12, pol + num + reso + chainlen + mkt + fresh)
 
         # 个股催化等级：涨停/涨幅 + 是否核心环节 + 板块热度
         for lk in links:
@@ -2279,6 +2543,18 @@ def chain_scan(news, ctop, scon=None, cand=None, indm=None, names=None, chgm=Non
     return out
 
 
+def _fmt_bj_ts(ts):
+    """时间戳按北京时间（UTC+8）格式化为 MM-DD HH:MM，避免服务器 UTC 时区慢 8 小时"""
+    if not ts:
+        return ""
+    try:
+        dt = datetime.datetime.fromtimestamp(
+            float(ts), datetime.timezone(datetime.timedelta(hours=8)))
+        return dt.strftime("%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
 def fetch_news_raw(limit=320, hours=48):
     """全量快讯（不做政策/题材筛选），专供产业链引擎与资讯搜索用"""
     out, seen = [], set()
@@ -2306,10 +2582,7 @@ def fetch_news_raw(limit=320, hours=48):
             seen.add(t)
             s2 = (it.get("digest") or it.get("short") or "").strip()
             tags = [x.get("name", "") for x in (it.get("tags") or [])]
-            try:
-                tm = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else ""
-            except Exception:
-                tm = ""
+            tm = _fmt_bj_ts(ts)
             out.append(dict(t=t, s=s2[:150], tag=tags[0] if tags else "", tm=tm,
                             url=it.get("url") or "", ts=ts))
         time.sleep(0.3)
@@ -2373,10 +2646,10 @@ def fetch_news(limit=10, hours=18):
             us += 1
         out.append(dict(t=t, s=s[:110], tag=tags[0] if tags else "",
                         url=it.get("url") or "",
-                        tm=time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else ""))
+                        tm=_fmt_bj_ts(ts), ts=ts))
         if len(out) >= limit:
             break
-    out.sort(key=lambda x: x["tm"], reverse=True)
+    out.sort(key=lambda x: -(x.get("ts") or 0))
     return out
 
 
@@ -2516,7 +2789,7 @@ def judge8(bars, rs5, amt_r):
     elif cum >= 0.7:
         d2, v2 = "逼近渡劫（总涨幅 %+.0f%%）" % (cum * 100), 0.5
     else:
-        d2, v2 = "未渡劫（总涨幅 %+.0f%%）" % (cum * 100), 0.5
+        d2, v2 = "未渡劫（总涨幅 %+.0f%%）" % (cum * 100), 0.0
     it.append(dict(k="天时·绕监管", ok=v2, v=d2))
     # 天时3 不死
     dn_i = [i for i in range(start, n - 1) if chg[i] <= -5]
@@ -2591,8 +2864,9 @@ def core_scan(cands, snap=None, idx_sym="sh000001", topn=3):
         rs5 = (r5 - i5) * 100.0
 
         # 吸金：近 3 日成交额均值 / 前 10 日均值（自身放大＝有场内存量资金调过来）
+        # vol 单位为手，换算成元必须 × 100
         try:
-            amt = [float(b[2]) * float(b[5]) for b in bars[-13:]]
+            amt = [float(b[2]) * float(b[5]) * 100.0 for b in bars[-13:]]
         except Exception:
             continue
         a3 = sum(amt[-3:]) / 3.0
@@ -2840,9 +3114,10 @@ def build_group(zt, zb, snap, stage=None, temp=0, max_lb=0, cores=None):
     }
 
 
-def build_brief(zt, zb, dtp, tblk, tdet, ind_top, stage, rotor, sent, max_lb):
+def build_brief(zt, zb, dtp, tblk, tdet, ind_top, stage, rotor, sent, max_lb, tzt=None):
     """早盘解读：把当日盘面压成几句人话 + 推荐炒作逻辑 + 相关个股"""
     zt_n, zb_n, dt_n = len(zt), len(zb), len(dtp)
+    tzt_map = tzt if isinstance(tzt, dict) else (zt if isinstance(zt, dict) else {})
     rate = 100.0 * zb_n / max(1, zt_n + zb_n)
     tone = {"高潮": "r", "发酵": "r", "启动": "y", "冰点": "g", "退潮": "g"}.get(stage, "y")
     mood = {"高潮": "情绪高潮", "发酵": "发酵中", "启动": "启动期",
@@ -2875,7 +3150,7 @@ def build_brief(zt, zb, dtp, tblk, tdet, ind_top, stage, rotor, sent, max_lb):
         for s in (b.get("stocks") or [])[:8]:
             r = (tdet.get(s["c"]) or "").strip()
             if not r:
-                r = (zt.get(s["c"]) or {}).get("reason") or ""
+                r = (tzt_map.get(s["c"]) or {}).get("reason") or ""
             if r:
                 why.append(dict(n=s["n"], c=s["c"], lb=s.get("lb") or 1, t=r))
             if len(why) >= 2:
@@ -3006,7 +3281,7 @@ def build_push(d):
     if cores:
         c = cores[0]
         L.append("")
-        _nm = (name_map.get(c.get("c")) or "").strip()
+        _nm = (c.get("n") or name_map.get(c.get("c")) or "").strip()
         _cd = c.get("c") or ""
         L.append("### ★ 唯一核心 %s" % (("%s %s" % (_nm, _cd)) if _nm and _nm != _cd else _cd))
         bits = []
@@ -3077,8 +3352,9 @@ def build_push(d):
 
     # ---- 尾巴 ----
     boom = d.get("boom") or []
+    _page_url = (os.environ.get("RADAR_PAGE_URL") or "").strip() or "https://andy-ai-01.github.io/qibao/"
     L.append("")
-    L.append("全部信号 **%d** 条 → [打开雷达](https://andy-ai-01.github.io/qibao/)" % len(boom))
+    L.append("全部信号 **%d** 条 → [打开雷达](%s)" % (len(boom), _page_url))
     if d.get("error"):
         L.append("")
         L.append("> ⚠ %s" % d["error"])
@@ -3170,7 +3446,728 @@ def strong_links(rows, closes_map, name_of, ind_map, trade_date, days=20, topn=5
     return done
 
 
+def calc_amt_threshold(now, snap_all):
+    """按已开盘交易分钟数动态折算活跃股成交额门槛（全天 240 分钟对应 5000 万）。
+    若处于盘前或全市场快照大部分已清零，返回 0.0 避免误杀全部股票。"""
+    if snap_all:
+        nonzero = sum(1 for q in snap_all.values() if (q.get("amt") or 0) > 0)
+        if nonzero < max(100, int(len(snap_all) * 0.1)):
+            return 0.0
+    hm = now.hour * 60 + now.minute
+    if hm < 9 * 60 + 30:
+        return 0.0
+    elif hm <= 11 * 60 + 30:
+        elapsed = max(1, hm - (9 * 60 + 30))
+    elif hm < 13 * 60:
+        elapsed = 120
+    elif hm <= 15 * 60:
+        elapsed = 120 + (hm - 13 * 60)
+    else:
+        elapsed = 240
+    return min(5e7, max(3e6, 5e7 * elapsed / 240.0))
+
+
+def accum_bars(bars, code, ind_map, cyc, ind_amt, ind_zt):
+    """累加近 45 日情绪与行业成交统计（含 c[i-1] <= 0 除零保护）"""
+    n = len(bars)
+    if n < 20:
+        return
+    c = [float(b[2]) for b in bars]
+    v = [float(b[5]) for b in bars]
+    dd = [b[0] for b in bars]
+    lim = 0.195 if str(code).startswith(("30", "68")) else 0.095
+    ind = ind_map.get(code, "") or ""
+    streak = 0
+    for i in range(max(1, n - 45), n):
+        if c[i - 1] <= 0:
+            streak = 0
+            continue
+        chg = c[i] / c[i - 1] - 1
+        k = dd[i]
+        cyc["tot"][k] += 1
+        if ind:
+            ind_amt[ind][k] += v[i] * 100 * c[i]
+        if chg >= lim:
+            cyc["zt"][k] += 1
+            if ind:
+                ind_zt[k][ind] += 1
+            streak += 1
+            if streak > cyc["lb"][k]:
+                cyc["lb"][k] = streak
+        else:
+            if chg <= -lim:
+                cyc["dt"][k] += 1
+            streak = 0
+        if chg > 0:
+            cyc["up"][k] += 1
+
+
+# ============================================================
+# 扫描结果新鲜度标注 & 信号账本（docs/ledger.json）+ 前向收益统计
+# ============================================================
+LEDGER_PATH = os.path.join(DOCS, "ledger.json")
+LEDGER_HORIZONS = (1, 3, 5, 10, 20)
+LEDGER_MIN_SAMPLE = 20
+LEDGER_BUY_TYPES = ("底共振", "生命线", "平台强破", "平台中破", "坑", "横盘突破",
+                    "二爆", "二板", "加仓", "底背离", "爆")
+LEDGER_EXTRA_FETCH_LIMIT = 200
+
+
+def build_freshness(now, trade_date, ok_fetch=0, fetch_total=0, stale_dropped=0,
+                    source_ok=None, fallbacks=None, is_premarket=False, is_holiday=False):
+    """构建扫描结果新鲜度元信息，供前端明确展示数据时效与源降级状态"""
+    today_str = now.strftime("%Y-%m-%d")
+    hm = now.hour * 100 + now.minute
+    if is_premarket:
+        session, label, is_final = "premarket", "盘前（沿用昨收定稿）", True
+    elif is_holiday:
+        session, label, is_final = "holiday_cached", "休市（沿用上一交易日定稿）", True
+    elif trade_date and trade_date < today_str:
+        session, label, is_final = "after_close", "非交易日/定稿数据", True
+    elif hm < 930:
+        session, label, is_final = "premarket", "盘前快照", False
+    elif hm < 1131:
+        session, label, is_final = "intraday_am", "盘中实时（上午）", False
+    elif hm < 1300:
+        session, label, is_final = "midday_break", "午间休市（上午收盘）", False
+    elif hm < 1500:
+        session, label, is_final = "intraday_pm", "盘中实时（下午）", False
+    else:
+        session, label, is_final = "after_close", "收盘定稿", True
+
+    fetch_ratio = round(100.0 * ok_fetch / max(1, fetch_total), 1) if fetch_total else 0.0
+    fbs = list(fallbacks or [])
+    warns = []
+    if stale_dropped:
+        warns.append("已剔除 %d 只非当日滞后信号" % stale_dropped)
+    if fetch_total and fetch_ratio < 90.0:
+        warns.append("K线抓取成功率 %.1f%%（免费源限流波动）" % fetch_ratio)
+    if fbs:
+        warns.append("触发备用源降级：%s" % "、".join(fbs))
+    if not is_final:
+        warns.append("盘中信号尚未收盘定型，实盘建议以收盘定稿为准")
+    return dict(
+        session=session,
+        session_label=label,
+        is_final=is_final,
+        trade_date=trade_date or "",
+        generated_at=now.strftime("%Y-%m-%d %H:%M:%S"),
+        fetch_ok=int(ok_fetch or 0),
+        fetch_total=int(fetch_total or 0),
+        fetch_ratio=fetch_ratio,
+        stale_dropped=int(stale_dropped or 0),
+        kline_sources=dict(source_ok or {}),
+        source_fallbacks=fbs,
+        warning="；".join(warns),
+    )
+
+
+def _ledger_empty(rebuilt=False, rebuild_reason=""):
+    now_str = bjnow().strftime("%Y-%m-%d %H:%M:%S")
+    return dict(
+        version=1,
+        updated=now_str,
+        trade_date="",
+        horizons=list(LEDGER_HORIZONS),
+        min_sample=LEDGER_MIN_SAMPLE,
+        meta=dict(
+            rebuilt=bool(rebuilt),
+            rebuild_reason=rebuild_reason or "",
+            created_at=now_str,
+            entry_modes=dict(
+                open="次日开盘买入（实盘口径，剔除次日开盘涨停不可成交样本并单列统计）",
+                close="信号日收盘买入（理论口径，前复权收盘价计算，全样本统计）",
+            ),
+        ),
+        overview={},
+        summary=[],
+        records=[],
+    )
+
+
+def _norm_ret_dict(d):
+    out = {}
+    src = d if isinstance(d, dict) else {}
+    for h in LEDGER_HORIZONS:
+        k = str(h)
+        v = src.get(k)
+        if v is None:
+            v = src.get(h)
+        if v is not None:
+            try:
+                out[k] = round(float(v), 2)
+            except Exception:
+                out[k] = None
+        else:
+            out[k] = None
+    return out
+
+
+def _norm_ledger_record(r):
+    if not isinstance(r, dict):
+        return None
+    code = str(r.get("code") or "").strip().zfill(6) if r.get("code") else ""
+    sig = str(r.get("signal_type") or "").strip()
+    dt = str(r.get("date") or "").strip()
+    if not code or not sig or not dt or len(dt) < 8:
+        return None
+    try:
+        sc = round(float(r.get("signal_close") or 0), 4)
+    except Exception:
+        sc = 0.0
+    if sc <= 0:
+        return None
+    mkt = r.get("market")
+    if mkt not in (0, 1):
+        mkt = 1 if code.startswith(("6", "9")) else 0
+    return dict(
+        code=code,
+        name=str(r.get("name") or code).strip(),
+        signal_type=sig,
+        pool=str(r.get("pool") or "signal").strip(),
+        date=dt,
+        signal_close=sc,
+        market=int(mkt),
+        score=round(float(r.get("score") or 0), 2) if r.get("score") is not None else 0,
+        chg=round(float(r.get("chg") or 0), 2) if r.get("chg") is not None else 0.0,
+        lead=str(r.get("lead") or "").strip(),
+        ind=str(r.get("ind") or "").strip(),
+        session=str(r.get("session") or "close").strip(),
+        added_at=str(r.get("added_at") or "").strip(),
+        next_date=str(r.get("next_date") or "").strip(),
+        next_open=round(float(r["next_open"]), 4) if r.get("next_open") is not None else None,
+        next_limit_up=bool(r.get("next_limit_up", False)),
+        untradable_open=bool(r.get("untradable_open", False)),
+        untradable_reason=str(r.get("untradable_reason") or "").strip(),
+        ret_close=_norm_ret_dict(r.get("ret_close")),
+        ret_open=_norm_ret_dict(r.get("ret_open")),
+        ret_open_blocked=_norm_ret_dict(r.get("ret_open_blocked")) if r.get("untradable_open") else None,
+        mdd_close=round(float(r["mdd_close"]), 2) if r.get("mdd_close") is not None else None,
+        mdd_open=round(float(r["mdd_open"]), 2) if r.get("mdd_open") is not None else None,
+        eval_date=str(r.get("eval_date") or "").strip(),
+        eval_bars=int(r.get("eval_bars") or 0),
+        eval_done=bool(r.get("eval_done", False)),
+    )
+
+
+def load_ledger(path=None):
+    """安全加载账本：缺失时初始化空账本；损坏时自动备份原文件并安全重建，永不崩溃"""
+    p = path or LEDGER_PATH
+    if not os.path.exists(p):
+        return _ledger_empty(rebuilt=False)
+    try:
+        raw_text = open(p, encoding="utf-8").read()
+        if not raw_text.strip():
+            raise ValueError("账本文件为空")
+        data = json.loads(raw_text)
+        if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+            raise ValueError("账本结构异常（缺少 records 列表）")
+    except Exception as e:
+        ts = bjnow().strftime("%Y%m%d_%H%M%S")
+        backup_path = "%s.corrupt.%s" % (p, ts)
+        try:
+            if os.path.getsize(p) > 0:
+                os.replace(p, backup_path)
+                print("  [ledger] 账本损坏（%s），已备份至 %s 并安全重建" % (e, backup_path), flush=True)
+            else:
+                print("  [ledger] 账本为空（%s），安全重建" % e, flush=True)
+        except Exception as e2:
+            print("  [ledger] 损坏账本备份失败（%s），直接安全重建" % e2, flush=True)
+        return _ledger_empty(rebuilt=True, rebuild_reason=str(e)[:160])
+
+    # 清洗并按 (code, signal_type, date) 去重
+    ledger = _ledger_empty(rebuilt=False)
+    ledger["updated"] = str(data.get("updated") or ledger["updated"])
+    ledger["trade_date"] = str(data.get("trade_date") or "")
+    if isinstance(data.get("meta"), dict):
+        ledger["meta"].update({k: v for k, v in data["meta"].items()
+                               if k not in ("rebuilt", "rebuild_reason")})
+    seen = set()
+    clean = []
+    for item in data.get("records") or []:
+        rec = _norm_ledger_record(item)
+        if not rec:
+            continue
+        key = (rec["code"], rec["signal_type"], rec["date"])
+        if key in seen:
+            continue
+        seen.add(key)
+        clean.append(rec)
+    ledger["records"] = clean
+    return ledger
+
+
+def ledger_append_signals(ledger, new_signals, session="close", now_str=None):
+    """追加当日新信号至账本（同 code+signal_type+date 只记一次，只追加不覆盖）。
+    唯一刷新场景：当日记录首次在盘中(intraday)入账，收盘定稿(close)且尚未跨日评估时更新 signal_close。"""
+    ts = now_str or bjnow().strftime("%Y-%m-%d %H:%M:%S")
+    records = ledger.setdefault("records", [])
+    seen = {}
+    for rec in records:
+        key = (rec["code"], rec["signal_type"], rec["date"])
+        seen[key] = rec
+    added = 0
+    upgraded = 0
+    for item in (new_signals or []):
+        rec = _norm_ledger_record(dict(item, session=session, added_at=item.get("added_at") or ts))
+        if not rec:
+            continue
+        key = (rec["code"], rec["signal_type"], rec["date"])
+        existing = seen.get(key)
+        if existing is not None:
+            if (existing.get("session") == "intraday" and session == "close"
+                    and not existing.get("next_date")):
+                existing["signal_close"] = rec["signal_close"]
+                existing["chg"] = rec["chg"]
+                existing["score"] = rec["score"]
+                existing["session"] = "close"
+                upgraded += 1
+            continue
+        records.append(rec)
+        seen[key] = rec
+        added += 1
+    return added, upgraded
+
+
+def extract_ledger_signals(rows, core_rows, group_cores, snap_all, closes_map,
+                           name_of, ind_map, trade_date):
+    """从单轮扫描结果提取待入账信号（起爆池 / 核心起爆池 / 抱团核心 / 各细分信号类型）"""
+    out = []
+    if not trade_date:
+        return out
+    seen_local = set()
+
+    def _emit(code, name, signal_type, pool, close_px, score=0, chg=0.0, lead="", ind=""):
+        c = str(code or "").strip().zfill(6) if code else ""
+        if not c or not signal_type or close_px is None or float(close_px) <= 0:
+            return
+        key = (c, signal_type, trade_date)
+        if key in seen_local:
+            return
+        seen_local.add(key)
+        out.append(dict(
+            code=c,
+            name=name or name_of.get(c, c),
+            signal_type=signal_type,
+            pool=pool,
+            date=trade_date,
+            signal_close=round(float(close_px), 4),
+            market=1 if c.startswith(("6", "9")) else 0,
+            score=score,
+            chg=round(float(chg or 0), 2),
+            lead=lead or "",
+            ind=ind or ind_map.get(c, "") or "",
+        ))
+
+    # 1. 起爆池整体 + 各细分买入信号类型
+    for r in (rows or []):
+        if r.get("date") != trade_date:
+            continue
+        c = r.get("code")
+        nm = r.get("name") or ""
+        px = r.get("close") or 0
+        sc = r.get("score") or 0
+        chg = r.get("chg") or 0
+        lead = r.get("lead") or ""
+        ind = r.get("ind") or ""
+        _emit(c, nm, "起爆池", "boom", px, sc, chg, lead, ind)
+        for tag in (r.get("tags") or []):
+            if tag in LEDGER_BUY_TYPES:
+                _emit(c, nm, tag, "signal", px, sc, chg, lead, ind)
+
+    # 2. 核心起爆池
+    for r in (core_rows or []):
+        if r.get("date") != trade_date:
+            continue
+        _emit(r.get("code"), r.get("name") or "", "核心起爆池", "core",
+              r.get("close") or 0, r.get("score") or 0, r.get("chg") or 0,
+              r.get("lead") or "", r.get("ind") or "")
+
+    # 3. 抱团核心（弱市抱团·分歧找核心）
+    for x in (group_cores or []):
+        c = str(x.get("c") or "").strip().zfill(6)
+        if not c:
+            continue
+        q = (snap_all or {}).get(c) or {}
+        px = float(q.get("px") or 0)
+        if px <= 0 and c in (closes_map or {}):
+            dt_c, arr_c = closes_map[c]
+            if dt_c == trade_date and arr_c:
+                px = float(arr_c[-1] or 0)
+        chg = float(q.get("chg") or x.get("chg") or 0)
+        _emit(c, x.get("n") or name_of.get(c, c), "抱团核心", "group_core",
+              px, x.get("sc") or 0, chg, "抱团核心", x.get("ind") or "")
+
+    return out
+
+
+def _eval_one_record(rec, bars):
+    """用单只股票的前复权日K线 [[date,o,c,h,l,vol], ...] 计算一条信号记录的前向收益。
+    返回 True 表示该记录本次得到有效更新。"""
+    if not bars or len(bars) < 2:
+        return False
+    sig_date = rec["date"]
+    idx = -1
+    for i, b in enumerate(bars):
+        if str(b[0]) == sig_date:
+            idx = i
+            break
+    if idx < 0:
+        return False
+
+    try:
+        entry_close_bar = float(bars[idx][2])
+    except Exception:
+        entry_close_bar = 0.0
+    if entry_close_bar <= 0:
+        entry_close_bar = float(rec.get("signal_close") or 0)
+    if entry_close_bar <= 0:
+        return False
+
+    n = len(bars)
+    ret_close = {str(h): None for h in LEDGER_HORIZONS}
+    for h in LEDGER_HORIZONS:
+        if idx + h < n:
+            try:
+                c_h = float(bars[idx + h][2])
+                if c_h > 0:
+                    ret_close[str(h)] = round((c_h / entry_close_bar - 1.0) * 100.0, 2)
+            except Exception:
+                pass
+    rec["ret_close"] = ret_close
+
+    # 观测窗口（T+1 ~ min(T+20, 最新一根)）盘中最低价最大回撤
+    end_idx = min(n - 1, idx + max(LEDGER_HORIZONS))
+    if end_idx >= idx + 1:
+        lows = []
+        for k in range(idx + 1, end_idx + 1):
+            try:
+                lk = float(bars[k][4])
+                if lk <= 0:
+                    lk = float(bars[k][2])
+                if lk > 0:
+                    lows.append(lk)
+            except Exception:
+                pass
+        if lows:
+            rec["mdd_close"] = round((min(lows) / entry_close_bar - 1.0) * 100.0, 2)
+
+    # 次日开盘买入口径（含涨停买不进判定）
+    if idx + 1 < n:
+        b1 = bars[idx + 1]
+        next_date = str(b1[0])
+        try:
+            o1 = float(b1[1])
+            c1 = float(b1[2])
+            l1 = float(b1[4])
+        except Exception:
+            o1 = c1 = l1 = 0.0
+        rec["next_date"] = next_date
+        rec["next_open"] = round(o1, 4) if o1 > 0 else None
+        lim = _code_limit(rec["code"])
+        zt1 = _zt_price(entry_close_bar, lim)
+        # 开盘价即触及涨停（含一字板与开盘涨停后开板）：按次日开盘买入口径均不可成交
+        open_at_zt = o1 > 0 and o1 >= zt1 - 0.005
+        close_at_zt = c1 > 0 and c1 >= zt1 - 0.005
+        rec["next_limit_up"] = bool(open_at_zt or close_at_zt)
+
+        if open_at_zt:
+            rec["untradable_open"] = True
+            rec["untradable_reason"] = (
+                "次日一字涨停不可成交" if (l1 > 0 and l1 >= zt1 - 0.005)
+                else "次日开盘涨停不可成交"
+            )
+            rec["ret_open"] = {str(h): None for h in LEDGER_HORIZONS}
+            rec["mdd_open"] = None
+            blocked = {str(h): None for h in LEDGER_HORIZONS}
+            for h in LEDGER_HORIZONS:
+                if idx + h < n:
+                    try:
+                        c_h = float(bars[idx + h][2])
+                        if c_h > 0:
+                            blocked[str(h)] = round((c_h / o1 - 1.0) * 100.0, 2)
+                    except Exception:
+                        pass
+            rec["ret_open_blocked"] = blocked
+        elif o1 > 0:
+            rec["untradable_open"] = False
+            rec["untradable_reason"] = ""
+            rec["ret_open_blocked"] = None
+            ret_open = {str(h): None for h in LEDGER_HORIZONS}
+            for h in LEDGER_HORIZONS:
+                if idx + h < n:
+                    try:
+                        c_h = float(bars[idx + h][2])
+                        if c_h > 0:
+                            ret_open[str(h)] = round((c_h / o1 - 1.0) * 100.0, 2)
+                    except Exception:
+                        pass
+            rec["ret_open"] = ret_open
+            if end_idx >= idx + 1:
+                lows = []
+                for k in range(idx + 1, end_idx + 1):
+                    try:
+                        lk = float(bars[k][4])
+                        if lk <= 0:
+                            lk = float(bars[k][2])
+                        if lk > 0:
+                            lows.append(lk)
+                    except Exception:
+                        pass
+                if lows:
+                    rec["mdd_open"] = round((min(lows) / o1 - 1.0) * 100.0, 2)
+
+    rec["eval_date"] = str(bars[-1][0])
+    rec["eval_bars"] = max(0, (n - 1) - idx)
+    rec["eval_done"] = bool(idx + max(LEDGER_HORIZONS) < n)
+    return True
+
+
+def evaluate_ledger_returns(ledger, bars_map=None, fetch_fn=None,
+                            max_extra_fetch=LEDGER_EXTRA_FETCH_LIMIT):
+    """为账本中所有未完结记录计算 T+1/T+3/T+5/T+10/T+20 双口径前向收益。
+    优先复用 bars_map（本轮扫描已拉取的 K 线缓存），缺失代码按需用 fetch_fn 补抓。"""
+    records = ledger.get("records") or []
+    local_bars = dict(bars_map or {})
+
+    # 收集不在 bars_map 中的未完结股票代码（按信号日期倒序优先补最近信号）
+    missing_order = []
+    seen_missing = set()
+    for rec in sorted(records, key=lambda x: x.get("date") or "", reverse=True):
+        if rec.get("eval_done"):
+            continue
+        code = rec["code"]
+        if code in local_bars or code in seen_missing:
+            continue
+        seen_missing.add(code)
+        missing_order.append((code, rec.get("market", 1 if code.startswith(("6", "9")) else 0)))
+
+    extra_fetched = 0
+    if fetch_fn and missing_order and max_extra_fetch > 0:
+        to_fetch = missing_order[:max_extra_fetch]
+
+        def _fetch_one(pair):
+            c, mkt = pair
+            sym = ("sh" if mkt == 1 else "sz") + c
+            try:
+                b = fetch_fn(sym)
+            except Exception:
+                b = None
+            return c, b
+
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(to_fetch)))) as ex:
+            for c, b in ex.map(_fetch_one, to_fetch):
+                if isinstance(b, (list, tuple)) and len(b) >= 2:
+                    local_bars[c] = b
+                    extra_fetched += 1
+
+    updated_cnt = 0
+    for rec in records:
+        if rec.get("eval_done"):
+            continue
+        b = local_bars.get(rec["code"])
+        if b and _eval_one_record(rec, b):
+            updated_cnt += 1
+    return updated_cnt, extra_fetched
+
+
+def summarize_ledger(records, min_sample=LEDGER_MIN_SAMPLE):
+    """按信号类型汇总胜率、平均收益、中位数、最差样本（最大回撤方向）及不可成交统计。
+    样本不足 min_sample (20) 的类型明确标注 low_sample=True 与不下结论提示。"""
+    by_type = defaultdict(list)
+    for rec in (records or []):
+        by_type[rec["signal_type"]].append(rec)
+
+    def _agg_horizon(items, mode, h_str):
+        field = "ret_open" if mode == "open" else "ret_close"
+        mdd_field = "mdd_open" if mode == "open" else "mdd_close"
+        vals = []
+        mdds = []
+        worst_rec = None
+        worst_val = None
+        for r in items:
+            if mode == "open" and r.get("untradable_open"):
+                continue
+            v = (r.get(field) or {}).get(h_str)
+            if v is None:
+                continue
+            fv = float(v)
+            vals.append(fv)
+            if worst_val is None or fv < worst_val:
+                worst_val = fv
+                worst_rec = r
+            mv = r.get(mdd_field)
+            if mv is not None:
+                mdds.append(float(mv))
+        n = len(vals)
+        low_sample = n < min_sample
+        if n == 0:
+            return dict(
+                n=0, win_rate=None, avg=None, median=None,
+                worst=None, worst_sample=None, worst_mdd=None,
+                low_sample=True,
+                conclusion="样本不足(<%d)，不下结论" % min_sample,
+            )
+        wins = sum(1 for x in vals if x > 0)
+        ws = dict(
+            code=worst_rec["code"],
+            name=worst_rec["name"],
+            date=worst_rec["date"],
+            ret=round(worst_val, 2),
+            mdd=worst_rec.get(mdd_field),
+        ) if worst_rec else None
+        return dict(
+            n=n,
+            win_rate=round(100.0 * wins / n, 1),
+            avg=round(sum(vals) / n, 2),
+            median=round(float(statistics.median(vals)), 2),
+            worst=round(worst_val, 2),
+            worst_sample=ws,
+            worst_mdd=round(min(mdds), 2) if mdds else None,
+            low_sample=low_sample,
+            conclusion=("样本不足(<%d)，不下结论" % min_sample) if low_sample else "",
+        )
+
+    order_rank = {"核心起爆池": 0, "起爆池": 1, "抱团核心": 2}
+    for idx_t, st_name in enumerate(LEDGER_BUY_TYPES, start=3):
+        order_rank[st_name] = idx_t
+
+    summary = []
+    for sig_type, items in by_type.items():
+        t1_obs = sum(1 for r in items if bool(r.get("next_date")))
+        untrad = sum(1 for r in items if r.get("untradable_open"))
+        untrad_rate = round(100.0 * untrad / t1_obs, 1) if t1_obs else 0.0
+        open_stats = {str(h): _agg_horizon(items, "open", str(h)) for h in LEDGER_HORIZONS}
+        close_stats = {str(h): _agg_horizon(items, "close", str(h)) for h in LEDGER_HORIZONS}
+        summary.append(dict(
+            signal_type=sig_type,
+            total_signals=len(items),
+            t1_observed=t1_obs,
+            untradable_open_count=untrad,
+            untradable_open_rate=untrad_rate,
+            open=open_stats,
+            close=close_stats,
+        ))
+    summary.sort(key=lambda x: (order_rank.get(x["signal_type"], 999), -x["total_signals"], x["signal_type"]))
+
+    dates = sorted({r["date"] for r in (records or []) if r.get("date")})
+    tot_t1 = sum(1 for r in (records or []) if bool(r.get("next_date")))
+    tot_untrad = sum(1 for r in (records or []) if r.get("untradable_open"))
+    tot_done = sum(1 for r in (records or []) if r.get("eval_done"))
+    overview = dict(
+        total_records=len(records or []),
+        unique_dates=len(dates),
+        date_start=dates[0] if dates else "",
+        date_end=dates[-1] if dates else "",
+        signal_types=len(summary),
+        t1_observed=tot_t1,
+        untradable_open_count=tot_untrad,
+        untradable_open_rate=round(100.0 * tot_untrad / tot_t1, 1) if tot_t1 else 0.0,
+        eval_done_count=tot_done,
+        min_sample=min_sample,
+    )
+    return overview, summary
+
+
+def save_ledger(ledger, path=None, prev_count=0):
+    """原子写盘账本 + 防缩水保护（只追加不覆盖）"""
+    p = path or LEDGER_PATH
+    records = ledger.get("records") or []
+    rebuilt = bool((ledger.get("meta") or {}).get("rebuilt"))
+    if not rebuilt and prev_count > 0 and len(records) < prev_count:
+        raise RuntimeError("账本保护拦截：记录数从 %d 异常缩水至 %d，拒绝覆盖 %s"
+                           % (prev_count, len(records), p))
+    records.sort(key=lambda x: (x.get("date") or "", x.get("signal_type") or "", x.get("code") or ""),
+                 reverse=True)
+    overview, summary = summarize_ledger(records, min_sample=int(ledger.get("min_sample") or LEDGER_MIN_SAMPLE))
+    ledger["records"] = records
+    ledger["overview"] = overview
+    ledger["summary"] = summary
+    ledger["updated"] = bjnow().strftime("%Y-%m-%d %H:%M:%S")
+    os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(ledger, f, ensure_ascii=False)
+    os.replace(tmp, p)
+    return ledger
+
+
+def merge_ledgers(remote_ledger, local_ledger):
+    """无损合并两份账本（用于 git push 冲突重试时防止任何一方的新增记录或已回填收益丢失）"""
+    base = _ledger_empty(rebuilt=False)
+    merged_map = {}
+
+    def _richness(r):
+        return (1 if r.get("eval_done") else 0,
+                int(r.get("eval_bars") or 0),
+                1 if r.get("session") == "close" else 0,
+                1 if r.get("next_date") else 0)
+
+    for src in (remote_ledger, local_ledger):
+        if not isinstance(src, dict):
+            continue
+        for item in (src.get("records") or []):
+            rec = _norm_ledger_record(item)
+            if not rec:
+                continue
+            key = (rec["code"], rec["signal_type"], rec["date"])
+            old = merged_map.get(key)
+            if old is None or _richness(rec) > _richness(old):
+                merged_map[key] = rec
+    base["records"] = list(merged_map.values())
+    td_r = str((remote_ledger or {}).get("trade_date") or "")
+    td_l = str((local_ledger or {}).get("trade_date") or "")
+    base["trade_date"] = max(td_r, td_l)
+    overview, summary = summarize_ledger(base["records"])
+    base["overview"] = overview
+    base["summary"] = summary
+    return base
+
+
 def main():
+    _reset_source_state()
+    now = bjnow()
+    today_str = now.strftime("%Y-%m-%d")
+    prev_data = {}
+    _data_path = os.path.join(DOCS, "data.json")
+    if os.path.exists(_data_path):
+        try:
+            prev_data = json.load(open(_data_path, encoding="utf-8")) or {}
+        except Exception:
+            prev_data = {}
+
+    # 盘前保护（09:30 前）：若已有上一交易日有效定稿数据，仅刷新盘前解读 pre，
+    # 避免盘前快照清零或用当日空涨停池覆盖昨收结果。
+    is_premarket = (now.hour < 9 or (now.hour == 9 and now.minute < 30))
+    if is_premarket and prev_data.get("trade_date") and not prev_data.get("error"):
+        print("  盘前模式（%s）：保留上一交易日 %s 定稿数据，仅刷新盘前解读"
+              % (now.strftime("%H:%M"), prev_data.get("trade_date")), flush=True)
+        try:
+            prev_data["pre"] = premarket()
+            print("  盘前解读 外盘%d 要闻%d 昨日涨停%d"
+                  % (len(prev_data["pre"]["global_idx"]),
+                     len(prev_data["pre"]["news"]),
+                     prev_data["pre"]["zt"]), flush=True)
+        except Exception as e:
+            print("  盘前解读失败 %s" % e, flush=True)
+        prev_data["updated"] = bjnow().strftime("%Y-%m-%d %H:%M:%S")
+        prev_data["freshness"] = build_freshness(
+            bjnow(), prev_data.get("trade_date"),
+            ok_fetch=prev_data.get("fetch_ok") or 0,
+            fetch_total=prev_data.get("fetch_total") or 0,
+            stale_dropped=prev_data.get("stale_dropped") or 0,
+            source_ok=(prev_data.get("freshness") or {}).get("kline_sources"),
+            fallbacks=_SOURCE_FALLBACKS,
+            is_premarket=True,
+        )
+        js = json.dumps(prev_data, ensure_ascii=False)
+        for fname, text in (("data.json", js), ("data.js", "window.__DATA__=" + js + ";")):
+            tmp = os.path.join(DOCS, fname + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp, os.path.join(DOCS, fname))
+        return
+
     # 中期趋势先算：等 5000 只票抓完，行情源已被限流，指数 K 线基本拉不到
     trend = None
     try:
@@ -3182,6 +4179,15 @@ def main():
               % (trend["zone"], trend["idx"], trend["ma120"], trend["dif"], trend["dea"]), flush=True)
     else:
         print("  中期趋势：指数日线取不到，本次不显示", flush=True)
+
+    # 节假日休市保护：09:40 后若指数最新交易日仍小于今天，且该日已定稿，跳过重复扫描与覆盖
+    if (trend and trend.get("date") and trend["date"] < today_str
+            and (now.hour > 9 or (now.hour == 9 and now.minute >= 40))
+            and prev_data.get("trade_date") == trend["date"]
+            and not prev_data.get("error")):
+        print("  今日休市（指数最新交易日 %s < 今日 %s，且已定稿），跳过扫描与覆盖"
+              % (trend["date"], today_str), flush=True)
+        return
 
     uni = universe()
     if len(uni) < MIN_UNIVERSE:
@@ -3198,59 +4204,45 @@ def main():
     snap_all = snapshot([_sym_of(s) for s in uni])
     print("  快照 %d/%d" % (len(snap_all), len(uni)), flush=True)
 
+    amt_th = calc_amt_threshold(now, snap_all)
+    # uni 已按市值降序排列：静态纳入前 800 大市值权重股，降低冷启动行业资金流向的前瞻偏差
+    static_cap_codes = set(s["code"] for s in uni[:800])
     active = []
     skipped = 0
-    for s in uni:
-        q = snap_all.get(s["code"])          # snapshot 的 key 是纯代码，不带 sh/sz 前缀
-        if not q:
-            active.append(s)                       # 快照没拿到的，照抓
-            continue
-        amt = q.get("amt") or 0
-        chg = q.get("chg") or 0
-        # 成交额 5000 万以上，或涨跌幅超 5%（异动股，坑/炸板基本都在这批里）
-        if amt >= 5e7 or abs(chg) >= 5.0:
-            active.append(s)
-        else:
-            skipped += 1
-    print("  活跃股 %d / 全市场 %d（跳过 %d 只低成交低波动）"
-          % (len(active), len(uni), skipped), flush=True)
+    if amt_th <= 0:
+        # 盘前冷启动或快照已清零时，不按当日成交额过滤，取市值前 2500 只兜底
+        active = uni[:2500]
+        skipped = max(0, len(uni) - len(active))
+        print("  快照未开盘或已清零，按市值取前 %d 只兜底" % len(active), flush=True)
+    else:
+        for s in uni:
+            q = snap_all.get(s["code"])          # snapshot 的 key 是纯代码，不带 sh/sz 前缀
+            if not q:
+                active.append(s)                 # 快照没拿到的，照抓
+                continue
+            amt = q.get("amt") or 0
+            chg = q.get("chg") or 0
+            # 按已开盘时长折算成交额门槛，或涨跌幅超 5%，或静态大市值权重股
+            if amt >= amt_th or abs(chg) >= 5.0 or s["code"] in static_cap_codes:
+                active.append(s)
+            else:
+                skipped += 1
+        print("  活跃股 %d / 全市场 %d（成交门槛 %.0f 万，跳过 %d 只低成交低波动）"
+              % (len(active), len(uni), amt_th / 1e4, skipped), flush=True)
 
     rows = []
     closes_map = {}   # code -> (最后一根K线日期, 近31日收盘价)，供强关联计算
+    ledger = load_ledger()
+    prev_ledger_count = len(ledger.get("records") or [])
+    pending_ledger_codes = {r["code"] for r in (ledger.get("records") or []) if not r.get("eval_done")}
+    ledger_bars_map = {}  # 复用本轮已抓 K 线，避免重复请求未完结账本标的
     CYC = {k: defaultdict(int) for k in ("zt", "dt", "up", "tot", "lb")}
 
     IND_AMT = defaultdict(lambda: defaultdict(float))   # 行业 -> 日期 -> 成交额
     IND_ZT = defaultdict(lambda: defaultdict(int))      # 日期 -> 行业 -> 涨停家数
 
     def accum(bars, code):
-        n = len(bars)
-        if n < 20:
-            return
-        c = [float(b[2]) for b in bars]
-        v = [float(b[5]) for b in bars]
-        dd = [b[0] for b in bars]
-        lim = 0.195 if code.startswith(("30", "68")) else 0.095
-        ind = ind_map.get(code, "") or ""
-        streak = 0
-        for i in range(max(1, n - 45), n):
-            chg = c[i] / c[i - 1] - 1
-            k = dd[i]
-            CYC["tot"][k] += 1
-            if ind:
-                IND_AMT[ind][k] += v[i] * 100 * c[i]
-            if chg >= lim:
-                CYC["zt"][k] += 1
-                if ind:
-                    IND_ZT[k][ind] += 1
-                streak += 1
-                if streak > CYC["lb"][k]:
-                    CYC["lb"][k] = streak
-            else:
-                if chg <= -lim:
-                    CYC["dt"][k] += 1
-                streak = 0
-            if chg > 0:
-                CYC["up"][k] += 1
+        accum_bars(bars, code, ind_map, CYC, IND_AMT, IND_ZT)
 
     def work(s, retry=False):
         sym = ("sh" if s["market"] == 1 else "sz") + s["code"]
@@ -3263,13 +4255,18 @@ def main():
                 or not isinstance(bars[-1], (list, tuple)) or not bars[-1]
                 or str(bars[-1][0]) < "2020"):
             return False
+        if s["code"] in pending_ledger_codes:
+            ledger_bars_map[s["code"]] = bars
         try:
             closes_map[s["code"]] = (str(bars[-1][0]),
                                      [float(b[2]) for b in bars[-31:]])
         except Exception:
             pass
-        accum(bars, s["code"])
-        r = analyse(bars)
+        try:
+            accum(bars, s["code"])
+            r = analyse(bars, s["code"])
+        except Exception:
+            return False
         if r and r["date"] == bars[-1][0]:
             r.update(code=s["code"], name=s["name"])
             rows.append(r)
@@ -3339,9 +4336,10 @@ def main():
 
     ratio = ok_fetch / max(1, len(active))
     err = ""
-    if ratio < 0.5:
-        err = "行情数据抓取失败（成功 %d/%d），本次结果不可信，请稍后重跑" % (ok_fetch, len(active))
+    if aborted or ratio < 0.5:
+        err = "行情数据抓取失败（成功 %d/%d），拒绝覆盖线上正常数据" % (ok_fetch, len(active))
         print("!! " + err, flush=True)
+        raise RuntimeError(err)
 
     name_of = {x["code"]: x.get("name") or x["code"] for x in uni}
     snap = snap_all
@@ -3363,9 +4361,9 @@ def main():
             r["track"] = "N"
         tracks[r["track"]] += 1
 
-    # ---------- 真实换手率二次判定（补 hs，过热扣分 / 初动加分）----------
+    # ---------- 真实换手率二次判定（直接复用 snap_all，补 hs，过热扣分 / 初动加分）----------
     try:
-        rows, n_hot, n_cold = turnover_filter(rows)
+        rows, n_hot, n_cold = turnover_filter(rows, snap_all)
         print("换手率校准 过热%d 初动%d" % (n_hot, n_cold), flush=True)
     except Exception as e:
         print("换手率校准失败(忽略): %r" % (e,), flush=True)
@@ -3383,10 +4381,13 @@ def main():
 
     # ---------- 剔除非当日信号 ----------
     # 部分股票的 K 线会被行情源滞后一交易日返回，analyse 的 date 取最后一根
-    # K 线日期，无法自证新鲜度。目标交易日取全部信号中的最新日期，
-    # 日期不一致的信号一律剔除，避免昨日突破混进今日起爆榜。
-    trade_date = max((r["date"] for r in rows + risk),
-                     default=bjnow().strftime("%Y-%m-%d"))
+    # K 线日期，无法自证新鲜度。目标交易日优先取全部信号中的最新日期，
+    # 若无信号则取 closes_map 最新日期或指数日期，确保盘前/节假日对齐上一交易日。
+    trade_date = max((r["date"] for r in rows + risk), default="")
+    if not trade_date and closes_map:
+        trade_date = max(d_ for d_, _ in closes_map.values())
+    if not trade_date:
+        trade_date = (trend or {}).get("date") or bjnow().strftime("%Y-%m-%d")
     stale_dropped = sum(1 for r in rows + risk if r["date"] != trade_date)
     if stale_dropped:
         print("剔除非当日信号 %d 只（目标交易日 %s）" % (stale_dropped, trade_date),
@@ -3406,11 +4407,13 @@ def main():
         print("强关联计算失败(忽略): %r" % (e,), flush=True)
 
     # ---------------- 涨停池 / 连板梯队 / 催化 / 情绪 ----------------
-    dstr = bjnow().strftime("%Y%m%d")
+    # dstr 与 trade_date 对齐，避免盘前/节假日用今天日期请求导致涨停池与板块全空
+    dstr = trade_date.replace("-", "")
     zt = zt_pool(dstr)
     zb = zb_pool(dstr)
     dtp = dt_pool(dstr)
-    print("涨停 %d 炸板 %d 跌停 %d 行业映射 %d" % (len(zt), len(zb), len(dtp), len(ind_map)), flush=True)
+    print("涨停 %d 炸板 %d 跌停 %d 行业映射 %d（日期 %s）"
+          % (len(zt), len(zb), len(dtp), len(ind_map), dstr), flush=True)
 
     # ---------- 同花顺异动解读（板块 + 一句话原因 + 全文解读） ----------
     tzt, tblk, tdet = {}, [], {}
@@ -3534,14 +4537,31 @@ def main():
          for h, e in ind_stat.items()],
         key=lambda x: (-x["n"], -x["max_lb"]))[:12]
 
-    # ---------- 情绪周期序列 ----------
-    cdates = sorted(CYC["tot"])[-30:]
+    # ---------- 情绪周期序列（当日用全市场真值，历史优先继承旧定稿，消除 active 前瞻偏差）----------
+    max_lb_zt = max([int(x.get("lbc") or 1) for x in zt], default=0)
+    temp_all = round(100.0 * up / max(1, up + dn), 1)
+    hist_cyc = {x["d"]: x for x in (prev_data.get("cycle") or [])
+                if isinstance(x, dict) and x.get("d")}
+    cdates = sorted(set(CYC["tot"].keys()) | set(hist_cyc.keys()) | {trade_date})[-30:]
+    cyc_scale = len(uni) / max(1, len(active))
     cycle = []
     for k in cdates:
-        z_, d_ = CYC["zt"][k], CYC["dt"][k]
-        t_ = CYC["tot"][k]
-        r_ = round(100.0 * CYC["up"][k] / max(1, t_), 1)
-        l_ = CYC["lb"][k]
+        if k == trade_date and (zt or dtp or snap_all):
+            z_, d_ = len(zt), len(dtp)
+            l_ = max_lb_zt
+            r_ = temp_all
+        elif k in hist_cyc and k != trade_date:
+            hrec = hist_cyc[k]
+            z_ = int(hrec.get("zt") or 0)
+            d_ = int(hrec.get("dt") or 0)
+            l_ = int(hrec.get("lb") or 0)
+            r_ = float(hrec.get("temp") or 0)
+        else:
+            z_ = round(CYC["zt"][k] * cyc_scale)
+            d_ = round(CYC["dt"][k] * cyc_scale)
+            t_ = CYC["tot"][k]
+            r_ = round(100.0 * CYC["up"][k] / max(1, t_), 1)
+            l_ = CYC["lb"][k]
         if d_ >= 20 or r_ <= 20:
             st = "冰点"
         elif z_ >= 90 or r_ >= 80:
@@ -3555,16 +4575,41 @@ def main():
         cycle.append(dict(d=k, zt=z_, dt=d_, lb=l_, temp=r_, st=st))
     stage = cycle[-1]["st"] if cycle else ""
 
-    # ---------- 资金流向 ----------
-    fdates = sorted(CYC["tot"])[-25:]
+    # ---------- 资金流向（全市场快照沉淀近25日行业成交额，消除 active 前瞻偏差）----------
+    full_ind_today = defaultdict(float)
+    for code_s, q_s in (snap_all or {}).items():
+        ind_s = ind_map.get(code_s) or ""
+        amt_s = float(q_s.get("amt") or 0)
+        if ind_s and amt_s > 0:
+            full_ind_today[ind_s] += amt_s
+    ind_hist = {}
+    raw_ih = prev_data.get("_ind_hist")
+    if isinstance(raw_ih, dict):
+        for d_k, m_v in raw_ih.items():
+            if isinstance(m_v, dict):
+                ind_hist[d_k] = {str(ik): float(iv) for ik, iv in m_v.items()}
+    if full_ind_today:
+        ind_hist[trade_date] = {ik: round(iv, 1) for ik, iv in full_ind_today.items()}
+    for old_d in sorted(ind_hist.keys())[:-25]:
+        ind_hist.pop(old_d, None)
+
+    if len(ind_hist) >= 5 and trade_date in ind_hist:
+        fdates = sorted(ind_hist.keys())[-25:]
+        src_ind_amt = defaultdict(dict)
+        for d_k in fdates:
+            for ik, iv in ind_hist[d_k].items():
+                src_ind_amt[ik][d_k] = iv
+    else:
+        fdates = sorted(CYC["tot"])[-25:]
+        src_ind_amt = IND_AMT
     tot_amt = {d: 0.0 for d in fdates}
-    for ind, m in IND_AMT.items():
+    for ind, m in src_ind_amt.items():
         for d in fdates:
             tot_amt[d] += m.get(d, 0.0)
     td = fdates[-1] if fdates else ""
     prev = fdates[-21:-1] if len(fdates) >= 21 else fdates[:-1]
     flow_rows = []
-    for ind, m in IND_AMT.items():
+    for ind, m in src_ind_amt.items():
         a_today = m.get(td, 0.0)
         if a_today <= 0 or tot_amt.get(td, 0) <= 0:
             continue
@@ -3662,6 +4707,11 @@ def main():
         print("  字辈失败: %s" % type(e).__name__, flush=True)
 
     # ---------- 概念催化 ----------
+    ctop, chain, nindex = [], [], []
+    prev_hot_keys = None
+    if (prev_data.get("trade_date") and prev_data.get("trade_date") != trade_date
+            and isinstance(prev_data.get("chain"), list)):
+        prev_hot_keys = set(x.get("key") for x in prev_data["chain"] if x.get("hot"))
     try:
         cpool = [dict(code=str(x.get("c")), name=x.get("n"), lb=int(x.get("lbc") or 1),
                       chg=round(float(x.get("zdp") or 0), 2))
@@ -3690,7 +4740,7 @@ def main():
             news_raw = fetch_news_raw(320)
             chgm = {c: round(float(v.get("chg") or 0), 2) for c, v in (snap or {}).items()}
             chain = chain_scan(news_raw, ctop, scon, list(cparts.values()), ind_map,
-                               name_of, chgm, all_mode=True)
+                               name_of, chgm, all_mode=True, prev_hot=prev_hot_keys)
             # 动态题材补齐（东财概念 + 同花顺板块 + 全量行业），手写的 8 条优先
             try:
                 ind_all = {}
@@ -3701,7 +4751,7 @@ def main():
                                              lb=int(vv.get("lb") or 0),
                                              chg=round(float(vv.get("chg") or 0), 2)))
                 dync = dyn_chains(news_raw, ctop, tblk, ind_map, name_of, chgm,
-                                  list(ind_all.values()))
+                                  list(ind_all.values()), prev_hot=prev_hot_keys)
                 have = set(x["key"] for x in chain)
                 extra = [x for x in dync if x["key"] not in have]
                 if extra:
@@ -3794,7 +4844,7 @@ def main():
 
     brief = {}
     try:
-        brief = build_brief(zt, zb, dtp, tblk, tdet, ind_top, stage, rotor, sent, max_lb)
+        brief = build_brief(zt, zb, dtp, tblk, tdet, ind_top, stage, rotor, sent, max_lb, tzt=tzt)
     except Exception as e:
         print("  早盘解读失败 %s" % e, flush=True)
 
@@ -3834,8 +4884,10 @@ def main():
                     x["n"] = xx.get("n") or ""
                     x["ind"] = (xx.get("hybk") or "").strip()
                     break
-            x.setdefault("n", "")
-            x.setdefault("ind", "")
+            if not x.get("n"):
+                x["n"] = name_of.get(x["c"], "")
+            if not x.get("ind"):
+                x["ind"] = ind_map.get(x["c"], "")
         print("  核心扫描 候选%d 命中%d" % (len(ccand), len(cores)), flush=True)
 
         grp = build_group(zt, zb, snap, stage,
@@ -3845,15 +4897,33 @@ def main():
     except Exception as e:
         print("  抱团·核心失败 %s" % e, flush=True)
 
+    hist_map = {x["d"]: int(x.get("b") or 0) for x in (prev_data.get("history") or [])
+                if isinstance(x, dict) and x.get("d")}
+    hist_map[trade_date] = sum(1 for r in rows if any(t in r["tags"] for t in ("爆", "二爆", "二板", "生命线")))
+    history = [dict(d=k, b=hist_map[k]) for k in sorted(hist_map.keys())[-30:]]
+
+    core_rows = [r for r in rows if any(t in r["tags"] for t in
+                 ("底共振", "生命线", "平台强破", "平台中破"))
+                 and r.get("score", 0) >= 2 and "炸板" not in r["tags"]
+                 and "ST" not in (r.get("name") or "").upper()][:60]
+    freshness = build_freshness(
+        bjnow(), trade_date,
+        ok_fetch=ok_fetch, fetch_total=len(active),
+        stale_dropped=stale_dropped,
+        source_ok=source_ok,
+        fallbacks=_SOURCE_FALLBACKS,
+    )
+
     payload = dict(updated=bjnow().strftime("%Y-%m-%d %H:%M:%S"),
                    trade_date=trade_date, universe=len(uni),
+                   freshness=freshness,
                    brief=brief,
         group=grp, pre=pre,
                    trend=trend,
                    market=dict(up=up, down=dn, total=len(snap),
                                temp=round(100.0 * up / max(1, up + dn), 1),
                                indexes=indexes()),
-                   boom=rows, risk=risk[:300], history=[],
+                   boom=rows, risk=risk[:300], history=history,
                    ladder=ladder, leaders=leaders, cycle=cycle, stage=stage, flow=flow, picks=picks, concept_top=ctop, wordplay=wplay, chain=chain, news=nindex, ind_top=ind_top, sentiment=sent,
                    ths_blocks=tblk,
                    ths_zt=[dict(code=k, name=v.get("name", ""), reason=v.get("reason", ""),
@@ -3862,15 +4932,13 @@ def main():
                                 opn=v.get("opn", 0))
                            for k, v in tzt.items()],
                    ths_desc=tdet,
-                   core=[r for r in rows if any(t in r["tags"] for t in
-                         ("底共振", "生命线", "平台强破", "平台中破"))
-                         and r.get("score", 0) >= 2 and "炸板" not in r["tags"]
-                         and "ST" not in (r.get("name") or "").upper()][:60],
+                   core=core_rows,
                    pits=[r for r in rows if "坑" in r["tags"]
                          and "ST" not in (r.get("name") or "").upper()][:80],
                    lhb=lhb_rows, lhb_top=lhb_top[:40], lhb_brief=lhb_b,
                    lhb_dept=lhb_drank, lhb_watch=lhb_watch, lhb_date=lhb_date,
-                   fetch_ok=ok_fetch, fetch_total=len(uni),
+                   _ind_hist=ind_hist,
+                   fetch_ok=ok_fetch, fetch_total=len(active),
                    stale_dropped=stale_dropped, error=err)
     js = json.dumps(payload, ensure_ascii=False)
     # 先写临时文件再原子替换，避免写一半被提交/读取
@@ -3879,6 +4947,26 @@ def main():
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)
         os.replace(tmp, os.path.join(DOCS, fname))
+
+    # ---------- 信号账本：持久化追加当日信号 + 前向收益回填 + 胜率汇总 ----------
+    try:
+        cur_now = bjnow()
+        sig_session = "close" if (cur_now.hour >= 15 or trade_date < cur_now.strftime("%Y-%m-%d")) else "intraday"
+        new_sigs = extract_ledger_signals(
+            rows, core_rows, (grp or {}).get("cores") or [],
+            snap_all, closes_map, name_of, ind_map, trade_date,
+        )
+        added_n, upgraded_n = ledger_append_signals(ledger, new_sigs, session=sig_session)
+        eval_n, extra_n = evaluate_ledger_returns(ledger, ledger_bars_map, fetch_fn=klines)
+        ledger["trade_date"] = trade_date
+        save_ledger(ledger, prev_count=prev_ledger_count)
+        ov = ledger.get("overview") or {}
+        print("  信号账本：新增 %d（收盘校准 %d），累计 %d 条 / %d 个交易日，本次评估 %d 条（补抓 %d 只）"
+              % (added_n, upgraded_n, ov.get("total_records", 0), ov.get("unique_dates", 0),
+                 eval_n, extra_n), flush=True)
+    except Exception as e:
+        print("  信号账本更新失败（保留原账本，不影响主榜单）: %r" % (e,), flush=True)
+
     print("signals %d  temp %.1f%%" % (len(rows), payload["market"]["temp"]), flush=True)
 
 
@@ -3889,6 +4977,17 @@ if __name__ == "__main__":
         do_push()
     elif "--lhb" in sys.argv:
         do_lhb()
+    elif "--merge-ledger" in sys.argv:
+        idx_arg = sys.argv.index("--merge-ledger")
+        if len(sys.argv) <= idx_arg + 3:
+            print("usage: scan_cloud.py --merge-ledger <remote> <local> <out>", flush=True)
+            sys.exit(2)
+        r_path, l_path, o_path = sys.argv[idx_arg + 1:idx_arg + 4]
+        r_led = load_ledger(r_path) if os.path.exists(r_path) else _ledger_empty()
+        l_led = load_ledger(l_path) if os.path.exists(l_path) else _ledger_empty()
+        merged = merge_ledgers(r_led, l_led)
+        save_ledger(merged, path=o_path, prev_count=max(len(r_led["records"]), len(l_led["records"])))
+        print("merged ledger records=%d -> %s" % (len(merged["records"]), o_path), flush=True)
     else:
         try:
             main()
