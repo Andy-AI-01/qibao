@@ -4124,9 +4124,10 @@ def merge_ledgers(remote_ledger, local_ledger):
     return base
 
 
-def _cycle_stage(z_, d_, r_):
-    """情绪周期阶段判定：先判高潮/强势，再判冰点（涨停>=60 的日不判冰点）。"""
-    if z_ >= 90 or r_ >= 80:
+def _cycle_stage(z_, d_, r_, lb_=0):
+    """情绪周期阶段判定：先判高潮/强势，再判冰点（涨停>=60 的日不判冰点）。
+    高潮 = 涨停>=90 或 上涨占比>=80% 且 最高连板>=4；只有普涨没有高度不算高潮。"""
+    if (z_ >= 90 or r_ >= 80) and lb_ >= 4:
         return "高潮"
     if r_ <= 20 or (d_ >= 20 and z_ < 60 and r_ < 50):
         return "冰点"
@@ -4149,7 +4150,7 @@ def reclassify_stage_payload(d):
         if not isinstance(x, dict):
             continue
         try:
-            st = _cycle_stage(int(x.get("zt") or 0), int(x.get("dt") or 0), float(x.get("temp") or 0))
+            st = _cycle_stage(int(x.get("zt") or 0), int(x.get("dt") or 0), float(x.get("temp") or 0), int(x.get("lb") or 0))
         except Exception:
             continue
         if x.get("st") != st:
@@ -4652,9 +4653,22 @@ def main():
     cyc_scale = len(uni) / max(1, len(active))
     cycle = []
     for k in cdates:
-        if k == trade_date and (zt or dtp or snap_all):
+        if k == trade_date and (zt or dtp):
             z_, d_ = len(zt), len(dtp)
             l_ = max_lb_zt
+            r_ = temp_all
+        elif k == trade_date and snap_all:
+            # 涨停池/跌停池取不到时，用全市场快照按涨跌幅上限近似（避免回退到只覆盖部分股票的 K 线累加值）
+            z_, d_ = 0, 0
+            for code_s, q_s in snap_all.items():
+                cg = float(q_s.get("chg") or 0)
+                lp = (_code_limit(code_s) - 1.0) * 100.0
+                if cg >= lp - 0.3:
+                    z_ += 1
+                elif cg <= -(lp - 0.3):
+                    d_ += 1
+            hrec0 = hist_cyc.get(k) or {}
+            l_ = int(hrec0.get("lb") or 0)
             r_ = temp_all
         elif k in hist_cyc and k != trade_date:
             hrec = hist_cyc[k]
@@ -4668,7 +4682,7 @@ def main():
             t_ = CYC["tot"][k]
             r_ = round(100.0 * CYC["up"][k] / max(1, t_), 1)
             l_ = CYC["lb"][k]
-        st = _cycle_stage(z_, d_, r_)
+        st = _cycle_stage(z_, d_, r_, l_)
         cycle.append(dict(d=k, zt=z_, dt=d_, lb=l_, temp=r_, st=st))
     stage = cycle[-1]["st"] if cycle else ""
 
@@ -4935,7 +4949,7 @@ def main():
 
     zb_rate = len(zb) / max(1, len(zt) + len(zb))
     max_lb = max([int(x.get("lbc") or 1) for x in zt], default=0)
-    strong = (len(zt) >= 45 and zb_rate <= 0.35 and max_lb >= 4)
+    strong = stage in ("启动", "发酵", "高潮")   # 与情绪周期阶段同口径，避免顶部「强势环境+弱情绪」自相矛盾
     sent = dict(level="强情绪" if strong else "弱情绪", zt=len(zt), zb=len(zb),
                 dt=len(dtp), zb_rate=round(zb_rate * 100, 1), max_lb=max_lb)
 
